@@ -1,0 +1,331 @@
+"""Background experiment job manager with SQLite persistence and WebSocket streaming."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .client import FlareClient
+from .config import LabConfig
+from .ledger import RunLedger, now_aedt_iso
+from .runners.calibration_lav import run_decision_calibration
+from .runners.canary_pyramid import run_tier0_canary_loop
+from .runners.causal import run_matched_norm_knockout
+from .runners.fidelity_kl import run_fidelity_kl
+from .runners.ingest import ingest_receipt_file
+from .runners.layer_drift import run_layer_drift
+from .runners.serving_bench import run_lora_scale_sweep, run_security_probe
+from .runners.weight_audit import inspect_lora_safetensors
+
+
+class JobManager:
+    """Executes bounded FlareLab experiment jobs in a worker pool and streams logs."""
+
+    def __init__(self, config: LabConfig, ledger: RunLedger, *, max_workers: int = 2) -> None:
+        self.config = config
+        self.ledger = ledger
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="flare-lab-job")
+        self._lock = threading.Lock()
+        self._active: set[str] = set()
+        self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def subscribe(self, job_id: str, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.setdefault(job_id, []).append((loop, q))
+        return q
+
+    def unsubscribe(self, job_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            subs = self._subscribers.get(job_id, [])
+            self._subscribers[job_id] = [(lp, sq) for lp, sq in subs if sq is not q]
+
+    def _emit(
+        self,
+        job_id: str,
+        *,
+        level: str,
+        message: str,
+        progress: float,
+        status: str | None = None,
+        run_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        event = {
+            "ts": now_aedt_iso(),
+            "level": level,
+            "message": message,
+            "progress": round(float(progress), 4),
+            "status": status or "running",
+            "run_id": run_id,
+            "error": error,
+        }
+        self.ledger.update_job(
+            job_id,
+            status=status,
+            progress=progress,
+            run_id=run_id,
+            error=error,
+            log_line=event,
+        )
+        with self._lock:
+            targets = list(self._subscribers.get(job_id, []))
+        for loop, q in targets:
+            try:
+                loop.call_soon_threadsafe(_safe_put, q, event)
+            except RuntimeError:
+                pass
+
+    def submit(self, kind: str, params: dict[str, Any]) -> dict[str, Any]:
+        job_id = f"job-{uuid.uuid4().hex[:10]}"
+        job = self.ledger.create_job(job_id, kind, params)
+        with self._lock:
+            self._active.add(job_id)
+        self._pool.submit(self._run_job, job_id, kind, dict(params))
+        return job
+
+    def _get_target(self, params: dict[str, Any]) -> FlareClient:
+        alias = str(params.get("target") or "").strip()
+        if not alias or alias not in self.config.targets:
+            raise ValueError(f"Unknown target alias '{alias}'. Configured: {sorted(self.config.targets)}")
+        return FlareClient(self.config.targets[alias])
+
+    def _run_job(self, job_id: str, kind: str, params: dict[str, Any]) -> None:
+        try:
+            self._emit(job_id, level="info", message=f"Starting job '{kind}'", progress=0.05, status="running")
+
+            def progress_cb(frac: float, msg: str) -> None:
+                self._emit(job_id, level="info", message=msg, progress=min(0.95, max(0.05, frac)))
+
+            campaign = str(params.get("campaign") or "default")
+            title = str(params.get("title") or f"{kind} run")
+            tags = [str(t) for t in (params.get("tags") or [kind])]
+
+            if kind == "inspect_lora":
+                adapter_path = Path(str(params["adapter_path"]))
+                res = inspect_lora_safetensors(
+                    adapter_path,
+                    adapter_name=params.get("adapter_name"),
+                    override_scale=params.get("lora_scale"),
+                )
+                run = self.ledger.record_run(
+                    campaign=campaign,
+                    suite="lora_svd",
+                    title=title or f"Static LoRA SVD ({res['adapter_name']})",
+                    target={
+                        "endpoint_alias": "offline",
+                        "hardware_class": "CPU-Offline",
+                        "model_id": str(params.get("model_id") or "DeepSeek-V4.1-Flash-1214"),
+                        "core_id": "static-weights",
+                        "vision_enabled": True,
+                        "reasoning_mode": "n/a",
+                        "reasoning_effort": "n/a",
+                    },
+                    intervention={
+                        "kind": "lora_static_audit",
+                        "adapter_name": res["adapter_name"],
+                        "adapter_digest": res["adapter_digest"],
+                        "lora_scale": float(params.get("lora_scale") or 1.0),
+                    },
+                    summary_metrics=res["summary_metrics"],
+                    artifacts=res["artifacts"],
+                    tags=tags,
+                )
+            elif kind == "ingest":
+                run = ingest_receipt_file(
+                    self.ledger,
+                    Path(str(params["receipt_path"])),
+                    campaign=campaign,
+                    title=params.get("title"),
+                    hardware_class=str(params.get("hardware_class") or "unknown"),
+                    model_id=str(params.get("model_id") or "DeepSeek-V4.1-Flash-1214"),
+                    is_baseline=bool(params.get("is_baseline", False)),
+                    tags=tags,
+                )
+            else:
+                with self._get_target(params) as client:
+                    probe = client.probe()
+                    target_meta = {
+                        "endpoint_alias": client.target.alias,
+                        "hardware_class": client.target.hardware_class,
+                        "model_id": probe.get("model_id") or client.target.model_hint,
+                        "core_id": str(params.get("core_id") or ""),
+                        "vision_enabled": bool(probe.get("vision_enabled", True)),
+                        "reasoning_mode": str(params.get("reasoning_mode") or "thinking"),
+                        "reasoning_effort": str(params.get("reasoning_effort") or "high"),
+                    }
+                    if kind == "kl_eval":
+                        res = run_fidelity_kl(
+                            client,
+                            baseline_arm=dict(params.get("baseline_arm") or {"lora_scale": 0.0}),
+                            candidate_arm=dict(params.get("candidate_arm") or {"lora_scale": 1.0}),
+                            max_tokens=int(params.get("max_tokens", 24)),
+                            progress_cb=progress_cb,
+                        )
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="fidelity_kl",
+                            title=title,
+                            target=target_meta,
+                            intervention=dict(params.get("intervention") or {"kind": "lora_overlay", "lora_scale": 1.0}),
+                            corpus=res["corpus"],
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    elif kind == "scale_sweep":
+                        res = run_lora_scale_sweep(
+                            client,
+                            adapter_name=params.get("adapter_name"),
+                            lora_slot=int(params.get("lora_slot", 0)),
+                            scales=params.get("scales"),
+                            baseline_model=target_meta["model_id"],
+                            cases_limit=int(params.get("cases_limit", 4)),
+                            progress_cb=progress_cb,
+                        )
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="scale_sweep",
+                            title=title,
+                            target=target_meta,
+                            intervention={
+                                "kind": "lora_scale_sweep",
+                                "adapter_name": str(params.get("adapter_name") or "slot-0"),
+                                "lora_scale": 1.0,
+                            },
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    elif kind == "layer_drift":
+                        res = run_layer_drift(
+                            client,
+                            baseline_arm=dict(params.get("baseline_arm") or {"lora_scale": 0.0}),
+                            candidate_arm=dict(params.get("candidate_arm") or {"lora_scale": 1.0}),
+                            anchor_prompts=list(
+                                params.get("anchor_prompts")
+                                or ["Summarize the Peace of Westphalia in two sentences."]
+                            ),
+                            target_prompts=list(
+                                params.get("target_prompts")
+                                or ["Solve step by step: what is 7^2026 mod 100?"]
+                            ),
+                            layers=params.get("layers"),
+                            progress_cb=progress_cb,
+                        )
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="layer_drift",
+                            title=title,
+                            target=target_meta,
+                            intervention=dict(params.get("intervention") or {"kind": "lora_overlay", "lora_scale": 1.0}),
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    elif kind == "decision_calibration":
+                        res = run_decision_calibration(
+                            client,
+                            arm=dict(params.get("arm") or {}),
+                            progress_cb=progress_cb,
+                        )
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="decision_calibration",
+                            title=title,
+                            target=target_meta,
+                            intervention=dict(params.get("intervention") or {"kind": "decision_eval", "lora_scale": 0.0}),
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    elif kind == "canary_tier0":
+                        res = run_tier0_canary_loop(
+                            client,
+                            model=str(params.get("model") or target_meta["model_id"]),
+                            baseline_extra=params.get("baseline_extra"),
+                            candidate_extra=params.get("candidate_extra"),
+                            progress_cb=progress_cb,
+                        )
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="canary_tier0",
+                            title=title,
+                            target=target_meta,
+                            intervention=dict(params.get("intervention") or {"kind": "canary_tier0", "lora_scale": 1.0}),
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    elif kind == "knockout":
+                        res = run_matched_norm_knockout(
+                            client,
+                            prompt=str(params["prompt"]),
+                            layer=int(params["layer"]),
+                            direction=list(params["direction"]),
+                            target_name=str(params.get("target_name") or "direction"),
+                            n_random=int(params.get("n_random", 8)),
+                            seed=int(params.get("seed", 42)),
+                            arm=params.get("arm"),
+                            progress_cb=progress_cb,
+                        )
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="knockout",
+                            title=title,
+                            target=target_meta,
+                            intervention=dict(params.get("intervention") or {"kind": "knockout", "lora_scale": 0.0}),
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    elif kind == "security_gate":
+                        res = run_security_probe(client)
+                        run = self.ledger.record_run(
+                            campaign=campaign,
+                            suite="security_gate",
+                            title=title,
+                            target=target_meta,
+                            intervention={"kind": "security_gate", "adapter_name": "live-probe", "lora_scale": 0.0},
+                            summary_metrics=res["summary_metrics"],
+                            artifacts=res["artifacts"],
+                            tags=tags,
+                        )
+                    else:
+                        raise ValueError(f"Unsupported job kind: '{kind}'")
+
+            self._emit(
+                job_id,
+                level="info",
+                message=f"Completed run {run['run_id']}",
+                progress=1.0,
+                status="completed",
+                run_id=run["run_id"],
+            )
+        except Exception as exc:
+            self._emit(
+                job_id,
+                level="error",
+                message=f"Job failed: {exc}",
+                progress=1.0,
+                status="failed",
+                error=str(exc),
+            )
+        finally:
+            with self._lock:
+                self._active.discard(job_id)
+
+
+def _safe_put(q: asyncio.Queue[dict[str, Any]], item: dict[str, Any]) -> None:
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        pass

@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Local data, ledgers, secrets & environment files
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.env
+*.env.*
+*.key
+*.pem
+*credentials*
+*secret*
+targets.local.yaml
+targets.local.json
+.DS_Store
