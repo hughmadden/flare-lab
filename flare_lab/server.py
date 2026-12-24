@@ -158,7 +158,7 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
         # Subscribe BEFORE reading DB snapshot to eliminate missed terminal-event race!
         q = jobs.subscribe(job_id, loop)
         try:
-            existing = ledger.get_job(job_id)
+            existing = await asyncio.to_thread(ledger.get_job, job_id)
             if not existing:
                 await websocket.send_json({"level": "error", "message": "Job not found", "status": "failed"})
                 return
@@ -192,7 +192,7 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
                     if event.get("status") in ("completed", "failed"):
                         break
                 except asyncio.TimeoutError:
-                    latest = ledger.get_job(job_id)
+                    latest = await asyncio.to_thread(ledger.get_job, job_id)
                     if latest and latest["status"] in ("completed", "failed"):
                         await websocket.send_json(
                             {

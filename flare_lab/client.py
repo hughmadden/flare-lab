@@ -320,22 +320,49 @@ class FlareClient:
     def push_lora(
         self,
         name: str,
-        path: str | Path,
+        path: str | Path | None = None,
         *,
+        safetensors_base64: str | None = None,
+        adapter_config: dict[str, Any] | None = None,
+        slot: int | None = None,
         scale: float = 1.0,
-        aliases: list[dict[str, Any]] | None = None,
-        sha256: str | None = None,
+        alias: str | None = None,
+        uncensored_alias: str | None = None,
+        allowed_scales: list[float] | None = None,
+        span_lora_slot: int | None = None,
+        span_lora_scale: float | None = None,
+        steer_profile: int | None = None,
+        router_profile: int | None = None,
     ) -> dict[str, Any]:
-        """Hot-load a LoRA adapter via `POST /admin/loras` (Helios auto-assigns a free slot)."""
+        """Hot-load a LoRA adapter via `POST /admin/loras` matching Helios `PostLoraJson` ABI."""
+        if (path is None) == (safetensors_base64 is None):
+            raise ValueError("Exactly one of 'path' or 'safetensors_base64' must be provided")
         payload: dict[str, Any] = {
             "name": str(name),
-            "path": str(path),
             "scale": float(scale),
         }
-        if aliases is not None:
-            payload["aliases"] = list(aliases)
-        if sha256 is not None:
-            payload["sha256"] = str(sha256)
+        if path is not None:
+            payload["path"] = str(path)
+        if safetensors_base64 is not None:
+            payload["safetensors_base64"] = str(safetensors_base64)
+        if adapter_config is not None:
+            payload["adapter_config"] = dict(adapter_config)
+        if slot is not None:
+            payload["slot"] = int(slot)
+        if alias is not None:
+            payload["alias"] = str(alias)
+        if uncensored_alias is not None:
+            payload["uncensored_alias"] = str(uncensored_alias)
+        if allowed_scales is not None:
+            payload["allowed_scales"] = [float(s) for s in allowed_scales]
+        if span_lora_slot is not None:
+            payload["span_lora_slot"] = int(span_lora_slot)
+        if span_lora_scale is not None:
+            payload["span_lora_scale"] = float(span_lora_scale)
+        if steer_profile is not None:
+            payload["steer_profile"] = int(steer_profile)
+        if router_profile is not None:
+            payload["router_profile"] = int(router_profile)
         data, _, _ = self.request_json("POST", "/admin/loras", admin=True, payload=payload)
         return data
 
@@ -362,6 +389,7 @@ class FlareClient:
         ablations: list[dict[str, Any]] | None = None,
         additives: list[dict[str, Any]] | None = None,
         clear: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Configure or clear dynamic 4-stream steering via `POST /admin/steering`."""
         payload: dict[str, Any] = {"clear": bool(clear)}
@@ -371,7 +399,8 @@ class FlareClient:
             payload["ablations"] = list(ablations)
         if additives is not None:
             payload["additives"] = list(additives)
-        data, _, _ = self.request_json("POST", "/admin/steering", admin=True, payload=payload)
+        route = "/admin/steering?force=true" if force else "/admin/steering"
+        data, _, _ = self.request_json("POST", route, admin=True, payload=payload)
         return data
 
     def push_router_bias(
@@ -380,6 +409,7 @@ class FlareClient:
         *,
         layers: list[dict[str, Any]] | None = None,
         clear: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Configure or clear MoE router logit biases via `POST /admin/router_bias`."""
         payload: dict[str, Any] = {"clear": bool(clear)}
@@ -387,7 +417,8 @@ class FlareClient:
             payload["profile"] = int(profile)
         if layers is not None:
             payload["layers"] = list(layers)
-        data, _, _ = self.request_json("POST", "/admin/router_bias", admin=True, payload=payload)
+        route = "/admin/router_bias?force=true" if force else "/admin/router_bias"
+        data, _, _ = self.request_json("POST", route, admin=True, payload=payload)
         return data
 
     def push_engram_overlay(

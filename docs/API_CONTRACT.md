@@ -192,6 +192,9 @@ Returns `RunDetail` (`RunSummary` plus `artifacts`: dict of typed structured vis
 22. `release_offload`: `{ "cold_restart_nvme": [{ "label", "context_tokens", "ttft_ms", "cache_hit_pct", "crc_errors", "needle_pass" }], "nonblocking_300k": { "long_ttft_ms", "short_ttft_p50_ms", "short_max_pause_ms", "short_requests_completed", "needle_pass" }, "zero_tax_ratio": number, "vm_swap_bytes": number, "xid_delta": number }`
 23. `security_checks`: `[{ "id", "name", "status", "detail", "latency_ms" }]`
 24. `headline_quartet`: `{ "prefill_summary", "decode_summary", "kv_tiers_summary", "quality_reasoning_summary" }`
+25. `surgery_compress`: `{ "operation": "compress_lora_svd", "format", "orig_params", "new_params", "active_params", "param_ratio", "active_param_ratio", "energy_retained", "max_ba_frobenius", "global_erank_mean", "max_frob_limit", "rescaled": boolean, "rescaled_modules": string[], "pad_to_max_rank": boolean, "padded_rank": number|null, "effective_rank_by_projection": Record<string, number> }`
+26. `surgery_merge`: `{ "operation": "merge_loras_orthogonal", "format", "num_adapters", "weights": number[], "target_rank", "oplora_eta", "rho_threshold", "primary_protect_k": number|null, "max_frob_limit", "pre_rho_mean", "post_rho_mean", "post_rho_vs_orig_mean", "energy_retained", "max_ba_frobenius", "global_erank_mean", "rescaled": boolean, "rescaled_modules": string[], "per_module_interference": [{ "layer", "projection", "secondary_idx", "pre_rho", "post_rho", "post_rho_vs_orig" }] }`
+27. `sniper_diagnosis`: `{ "total_entries", "active_sniper_count", "already_solved_count", "beyond_frontier_count", "bucket_counts": Record<string, number>, "all_bucket_counts": Record<string, number>, "recommended_plan": [{ "bucket", "active_count", "sniper_ids": string[], "tier", "tier_s0", "tier_s1", "target_socket" }], "routed_entries": [{ "id", "status", "bucket", "reason", "tier", "tier_s0", "tier_s1", "target_socket" }] }`
 
 ### `POST api/v1/runs/{run_id}/baseline`
 Body `{ "is_baseline": true }`. Sets or clears pinned baseline in the run's campaign.
@@ -203,7 +206,7 @@ Deletes a run from the SQLite ledger (`{ "deleted": true, "run_id": "..." }`).
 Computes paired metric deltas, McNemar & bootstrap CIs (when per-item outcomes exist), gate changes, and side-by-side chart series.
 
 ### `POST api/v1/jobs`, `GET api/v1/jobs`, `GET api/v1/jobs/{job_id}` & `WS api/v1/jobs/{job_id}/stream`
-Launches bounded experiment runners asynchronously (`inspect_lora`, `kl_eval`, `scale_sweep`, `layer_drift`, `decision_calibration`, `knockout`, `canary_tier0`, `security_gate`, `ccf_surgery`, `ingest`), enforces `FLARE_LAB_ALLOWED_DIRS` path confinement on HTTP file jobs, and streams structured log lines `{ "ts", "level", "message", "progress": 0.0..1.0, "status", "run_id": null|string }`.
+Launches bounded experiment runners asynchronously (`inspect_lora`, `kl_eval`, `scale_sweep`, `layer_drift`, `decision_calibration`, `knockout`, `canary_tier0`, `security_gate`, `ccf_surgery`, `surgery_compress_lora`, `surgery_merge_loras`, `ingest`), enforces `FLARE_LAB_ALLOWED_DIRS` path confinement plus ledger/artifacts write protection on HTTP file jobs, and streams structured log lines `{ "ts", "level", "message", "progress": 0.0..1.0, "status", "run_id": null|string }`.
 
 ### `POST api/v1/reports/export`
 Body `{ "run_ids": string[], "title": string, "format": "markdown"|"html", "public_sanitize": true }`.

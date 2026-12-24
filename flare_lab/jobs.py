@@ -112,6 +112,37 @@ class JobManager:
             raise ValueError(f"Missing required parameter '{label}'")
         return resolve_confined_path(str(raw_path), self.config.effective_allowed_dirs())
 
+    def _resolve_output_path(
+        self,
+        raw_path: Any,
+        label: str,
+        *,
+        require_safetensors: bool = False,
+    ) -> Path:
+        """Confine output paths inside `allowed_local_dirs` while protecting SQLite ledger & artifacts."""
+        candidate = self._resolve_local_file(raw_path, label)
+        db_path = self.config.db_path.expanduser().resolve()
+        artifacts_dir = self.config.artifacts_dir.expanduser().resolve()
+        protected_db_files = {
+            db_path,
+            db_path.with_name(db_path.name + "-wal"),
+            db_path.with_name(db_path.name + "-shm"),
+            db_path.with_name(db_path.name + "-journal"),
+        }
+        if candidate in protected_db_files:
+            raise PermissionError(f"Refusing to write '{label}' over FlareLab ledger database")
+        if candidate.is_relative_to(artifacts_dir):
+            raise PermissionError(f"Refusing to write '{label}' inside FlareLab artifacts_dir")
+        if require_safetensors:
+            if candidate.suffix.lower() != ".safetensors":
+                raise ValueError(f"'{label}' must end with '.safetensors', got '{candidate.name}'")
+        else:
+            if db_path.is_relative_to(candidate) or artifacts_dir.is_relative_to(candidate):
+                raise PermissionError(
+                    f"Output directory '{label}' must not overlap FlareLab ledger or artifacts_dir"
+                )
+        return candidate
+
     def _run_job(self, job_id: str, kind: str, params: dict[str, Any]) -> None:
         try:
             self._emit(job_id, level="info", message=f"Starting job '{kind}'", progress=0.05, status="running")
@@ -160,19 +191,38 @@ class JobManager:
                 out_raw = params.get("output_path") or str(
                     self.config.data_dir / "ccf_outputs" / f"{adapter_path.stem}-ccf.safetensors"
                 )
-                output_path = self._resolve_local_file(out_raw, "output_path")
+                output_path = self._resolve_output_path(out_raw, "output_path", require_safetensors=True)
                 lambda_reg = float(params.get("lambda_reg", 0.5))
-                # If caller passes an optional live target with layer_stats covariance, collect it;
-                # otherwise apply isotropic/provided anchor covariance preview cleanly.
                 cov_by_layer: dict[int, np.ndarray] = {}
                 raw_cov = params.get("cov_anchor_by_layer")
                 if isinstance(raw_cov, dict):
                     for k, mat in raw_cov.items():
                         cov_by_layer[int(k)] = np.asarray(mat, dtype=np.float64)
+                cov_target_by_layer: dict[int, np.ndarray] | None = None
+                raw_target_cov = params.get("cov_target_by_layer")
+                if isinstance(raw_target_cov, dict):
+                    cov_target_by_layer = {
+                        int(k): np.asarray(mat, dtype=np.float64)
+                        for k, mat in raw_target_cov.items()
+                    }
+                proj_covs: dict[str, tuple[np.ndarray, np.ndarray | None]] | None = None
+                raw_proj_covs = params.get("proj_covs")
+                if isinstance(raw_proj_covs, dict):
+                    proj_covs = {}
+                    for pk, pv in raw_proj_covs.items():
+                        if not isinstance(pv, (list, tuple)) or len(pv) != 2:
+                            raise ValueError(
+                                f"proj_covs['{pk}'] must be a 2-element [anchor_cov, target_cov_or_null]"
+                            )
+                        sa_mat = np.asarray(pv[0], dtype=np.float64)
+                        st_mat = np.asarray(pv[1], dtype=np.float64) if pv[1] is not None else None
+                        proj_covs[str(pk)] = (sa_mat, st_mat)
                 res = apply_ccf_lora_surgery(
                     adapter_path,
                     output_path,
                     cov_anchor_by_layer=cov_by_layer,
+                    cov_target_by_layer=cov_target_by_layer,
+                    proj_covs=proj_covs,
                     lambda_reg=lambda_reg,
                     max_file_bytes=self.config.max_local_file_bytes,
                 )
@@ -208,7 +258,7 @@ class JobManager:
                 out_raw = params.get("out_dir") or str(
                     self.config.data_dir / "surgery_outputs" / f"{adapter_path.stem}-r{rank}-{job_id}"
                 )
-                out_dir = self._resolve_local_file(out_raw, "out_dir")
+                out_dir = self._resolve_output_path(out_raw, "out_dir", require_safetensors=False)
                 raw_rank_map = params.get("rank_map")
                 rank_map = (
                     {str(k): int(v) for k, v in raw_rank_map.items()}
@@ -262,7 +312,7 @@ class JobManager:
                 out_raw = params.get("out_dir") or str(
                     self.config.data_dir / "surgery_outputs" / f"merged-{job_id}"
                 )
-                out_dir = self._resolve_local_file(out_raw, "out_dir")
+                out_dir = self._resolve_output_path(out_raw, "out_dir", require_safetensors=False)
                 raw_weights = params.get("weights")
                 weights = (
                     [float(w) for w in raw_weights]
@@ -272,6 +322,12 @@ class JobManager:
                 target_rank = int(params.get("target_rank", 32))
                 oplora_eta = float(params.get("oplora_eta", 0.85))
                 max_frob = float(params.get("max_frob", 0.28))
+                primary_protect_k = (
+                    int(params["primary_protect_k"])
+                    if params.get("primary_protect_k") is not None
+                    else None
+                )
+                rho_threshold = float(params.get("rho_threshold", 0.0))
                 progress_cb(0.25, f"merging {len(resolved_paths)} LoRAs via thin-QR OPLoRA/TSV-M")
                 res = merge_loras_orthogonal(
                     resolved_paths,
@@ -280,6 +336,8 @@ class JobManager:
                     target_rank=target_rank,
                     oplora_eta=oplora_eta,
                     max_frob=max_frob,
+                    primary_protect_k=primary_protect_k,
+                    rho_threshold=rho_threshold,
                     max_file_bytes=self.config.max_local_file_bytes,
                 )
                 run = self.ledger.record_run(

@@ -46,6 +46,8 @@ const JOB_KINDS: { value: JobKind; label: string; offline?: boolean }[] = [
   { value: 'canary_tier0', label: 'canary_tier0 — DSF++ Tier 0 Guardrail & Target Loop' },
   { value: 'security_gate', label: 'security_gate — Security Hardening Probe' },
   { value: 'ccf_surgery', label: 'ccf_surgery — Closed-Form CCF Weight Surgery', offline: true },
+  { value: 'surgery_compress_lora', label: 'surgery_compress_lora — Thin-QR SVD / PARA LoRA Compression', offline: true },
+  { value: 'surgery_merge_loras', label: 'surgery_merge_loras — Orthogonal OPLoRA / TSV-M LoRA Merge', offline: true },
   { value: 'ingest', label: 'ingest — Import Existing Receipt File into Ledger', offline: true },
 ];
 
@@ -74,6 +76,14 @@ export function LauncherView({
   const [knockoutNRandom, setKnockoutNRandom] = useState('8');
   const [knockoutDirectionCsv, setKnockoutDirectionCsv] = useState('');
   const [lambdaReg, setLambdaReg] = useState('0.5');
+  const [surgeryRank, setSurgeryRank] = useState('16');
+  const [surgeryRankMapCsv, setSurgeryRankMapCsv] = useState('');
+  const [surgeryMaxFrob, setSurgeryMaxFrob] = useState('0.28');
+  const [surgeryPadToMaxRank, setSurgeryPadToMaxRank] = useState(false);
+  const [mergeAdapterPathsCsv, setMergeAdapterPathsCsv] = useState('');
+  const [mergeWeightsCsv, setMergeWeightsCsv] = useState('1.0, 0.8');
+  const [mergeTargetRank, setMergeTargetRank] = useState('32');
+  const [mergeOploraEta, setMergeOploraEta] = useState('0.85');
   const [extraJson, setExtraJson] = useState('{}');
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -260,6 +270,50 @@ export function LauncherView({
         if (Number.isFinite(lam)) params.lambda_reg = lam;
       }
 
+      if (jobKind === 'surgery_compress_lora') {
+        if (adapterPath.trim()) params.adapter_path = adapterPath.trim();
+        if (outputPath.trim()) params.out_dir = outputPath.trim();
+        const r = Number(surgeryRank);
+        if (Number.isInteger(r) && r >= 1) params.rank = r;
+        const mf = Number(surgeryMaxFrob);
+        if (Number.isFinite(mf) && mf > 0) params.max_frob = mf;
+        params.pad_to_max_rank = surgeryPadToMaxRank;
+        if (surgeryRankMapCsv.trim()) {
+          const rmap: Record<string, number> = {};
+          for (const piece of surgeryRankMapCsv.split(',')) {
+            const p = piece.trim();
+            if (!p) continue;
+            const eq = p.indexOf('=');
+            if (eq <= 0) throw new Error(`Invalid rank_map entry '${p}'; expected proj=rank`);
+            const k = p.slice(0, eq).trim();
+            const v = Number(p.slice(eq + 1).trim());
+            if (!Number.isInteger(v) || v < 1) throw new Error(`Invalid rank for '${k}'`);
+            rmap[k] = v;
+          }
+          if (Object.keys(rmap).length > 0) params.rank_map = rmap;
+        }
+      }
+
+      if (jobKind === 'surgery_merge_loras') {
+        const paths = mergeAdapterPathsCsv
+          .split(/\r?\n|,/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (paths.length > 0) params.adapter_paths = paths;
+        if (outputPath.trim()) params.out_dir = outputPath.trim();
+        const weights = mergeWeightsCsv
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isFinite(n));
+        if (weights.length > 0) params.weights = weights;
+        const tr = Number(mergeTargetRank);
+        if (Number.isInteger(tr) && tr >= 1) params.target_rank = tr;
+        const eta = Number(mergeOploraEta);
+        if (Number.isFinite(eta)) params.oplora_eta = eta;
+        const mf = Number(surgeryMaxFrob);
+        if (Number.isFinite(mf) && mf > 0) params.max_frob = mf;
+      }
+
       if (jobKind === 'ingest') {
         if (receiptPath.trim()) params.receipt_path = receiptPath.trim();
       }
@@ -401,7 +455,7 @@ export function LauncherView({
               </label>
             </div>
 
-            {(jobKind === 'inspect_lora' || jobKind === 'ccf_surgery') && (
+            {(jobKind === 'inspect_lora' || jobKind === 'ccf_surgery' || jobKind === 'surgery_compress_lora') && (
               <label className="field-label">
                 <span>Adapter Path (server-local safetensors file or dir)</span>
                 <input
@@ -412,6 +466,137 @@ export function LauncherView({
                   placeholder="adapter_model.safetensors"
                 />
               </label>
+            )}
+
+            {jobKind === 'surgery_compress_lora' && (
+              <>
+                <div className="grid-3">
+                  <label className="field-label">
+                    <span>Output Directory (confined)</span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={outputPath}
+                      onChange={(e) => setOutputPath(e.target.value)}
+                      placeholder="surgery_outputs/adapter-r16"
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Uniform Rank</span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      className="input mono"
+                      value={surgeryRank}
+                      onChange={(e) => setSurgeryRank(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Max ||BA||_F Cap</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="input mono"
+                      value={surgeryMaxFrob}
+                      onChange={(e) => setSurgeryMaxFrob(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="grid-2">
+                  <label className="field-label">
+                    <span>Optional PARA Rank Map (e.g. wo_b=4,w2=8,wkv=12,wq_a=12,wq_b=16)</span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={surgeryRankMapCsv}
+                      onChange={(e) => setSurgeryRankMapCsv(e.target.value)}
+                      placeholder="wo_b=4,w2=8,wkv=12,wq_a=12,wq_b=16"
+                    />
+                  </label>
+                  <label className="field-label" style={{ justifyContent: 'flex-end' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 18 }}>
+                      <input
+                        type="checkbox"
+                        checked={surgeryPadToMaxRank}
+                        onChange={(e) => setSurgeryPadToMaxRank(e.target.checked)}
+                      />
+                      Zero-pad PARA ranks to max rank (omit rank_pattern)
+                    </span>
+                  </label>
+                </div>
+              </>
+            )}
+
+            {jobKind === 'surgery_merge_loras' && (
+              <>
+                <label className="field-label">
+                  <span>Adapter Paths (2+ comma- or newline-separated confined paths, primary first)</span>
+                  <textarea
+                    rows={2}
+                    className="textarea mono"
+                    value={mergeAdapterPathsCsv}
+                    onChange={(e) => setMergeAdapterPathsCsv(e.target.value)}
+                    placeholder="adapters/primary, adapters/secondary"
+                  />
+                </label>
+                <div className="grid-2">
+                  <label className="field-label">
+                    <span>Output Directory (confined)</span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={outputPath}
+                      onChange={(e) => setOutputPath(e.target.value)}
+                      placeholder="surgery_outputs/merged"
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Weights CSV</span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={mergeWeightsCsv}
+                      onChange={(e) => setMergeWeightsCsv(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="grid-3">
+                  <label className="field-label">
+                    <span>Target Rank</span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      className="input mono"
+                      value={mergeTargetRank}
+                      onChange={(e) => setMergeTargetRank(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>OPLoRA Eta [0..1]</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      className="input mono"
+                      value={mergeOploraEta}
+                      onChange={(e) => setMergeOploraEta(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Max ||BA||_F Cap</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="input mono"
+                      value={surgeryMaxFrob}
+                      onChange={(e) => setSurgeryMaxFrob(e.target.value)}
+                    />
+                  </label>
+                </div>
+              </>
             )}
 
             {jobKind === 'ccf_surgery' && (

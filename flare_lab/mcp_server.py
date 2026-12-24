@@ -119,6 +119,8 @@ TOOLS: list[dict[str, Any]] = [
                 "target_rank": {"type": "integer", "default": 32},
                 "oplora_eta": {"type": "number", "default": 0.85},
                 "max_frob": {"type": "number", "default": 0.28},
+                "primary_protect_k": {"type": "integer"},
+                "rho_threshold": {"type": "number", "default": 0.0},
             },
             "required": ["adapter_paths", "out_dir"],
         },
@@ -147,10 +149,19 @@ def handle_rpc(
     targets: dict[str, Any],
     *,
     allowed_dirs: tuple[Path, ...] | None = None,
+    allow_unconfined: bool = False,
 ) -> dict[str, Any] | None:
+    """Dispatch a single JSON-RPC 2.0 MCP message (fail-closed path confinement by default)."""
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
+
+    if allowed_dirs is not None:
+        effective_allowed: tuple[Path, ...] | None = allowed_dirs
+    elif allow_unconfined:
+        effective_allowed = None
+    else:
+        effective_allowed = (ledger.db_path.parent.expanduser().resolve(),)
 
     if method == "initialize":
         return {
@@ -170,7 +181,7 @@ def handle_rpc(
         name = params.get("name")
         args = params.get("arguments") or {}
         try:
-            payload = _dispatch_tool(name, args, ledger, targets, allowed_dirs=allowed_dirs)
+            payload = _dispatch_tool(name, args, ledger, targets, allowed_dirs=effective_allowed)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -194,6 +205,20 @@ def _resolve_mcp_path(raw: str, allowed_dirs: tuple[Path, ...] | None) -> Path:
     if allowed_dirs is not None:
         return resolve_confined_path(raw, allowed_dirs)
     return Path(raw).expanduser().resolve()
+
+
+def _resolve_mcp_out_dir(raw: str, ledger: RunLedger, allowed_dirs: tuple[Path, ...] | None) -> Path:
+    out_dir = _resolve_mcp_path(raw, allowed_dirs)
+    db_path = ledger.db_path.expanduser().resolve()
+    artifacts_dir = ledger.artifacts_dir.expanduser().resolve()
+    if (
+        out_dir == db_path
+        or out_dir.is_relative_to(artifacts_dir)
+        or db_path.is_relative_to(out_dir)
+        or artifacts_dir.is_relative_to(out_dir)
+    ):
+        raise PermissionError("out_dir must not overlap FlareLab ledger or artifacts_dir")
+    return out_dir
 
 
 def _dispatch_tool(
@@ -245,7 +270,7 @@ def _dispatch_tool(
         )
     if name == "flare_surgery_compress_lora":
         ap = _resolve_mcp_path(str(args["adapter_path"]), allowed_dirs)
-        out_dir = _resolve_mcp_path(str(args["out_dir"]), allowed_dirs)
+        out_dir = _resolve_mcp_out_dir(str(args["out_dir"]), ledger, allowed_dirs)
         raw_rmap = args.get("rank_map")
         rmap = {str(k): int(v) for k, v in raw_rmap.items()} if isinstance(raw_rmap, dict) else None
         return compress_lora_svd(
@@ -261,9 +286,12 @@ def _dispatch_tool(
         if not isinstance(raw_paths, list) or len(raw_paths) < 2:
             raise ValueError("adapter_paths must contain at least 2 paths")
         paths = [_resolve_mcp_path(str(p), allowed_dirs) for p in raw_paths]
-        out_dir = _resolve_mcp_path(str(args["out_dir"]), allowed_dirs)
+        out_dir = _resolve_mcp_out_dir(str(args["out_dir"]), ledger, allowed_dirs)
         raw_weights = args.get("weights")
         weights = [float(w) for w in raw_weights] if isinstance(raw_weights, list) else [1.0] * len(paths)
+        primary_protect_k = (
+            int(args["primary_protect_k"]) if args.get("primary_protect_k") is not None else None
+        )
         return merge_loras_orthogonal(
             paths,
             weights,
@@ -271,6 +299,8 @@ def _dispatch_tool(
             target_rank=int(args.get("target_rank", 32)),
             oplora_eta=float(args.get("oplora_eta", 0.85)),
             max_frob=float(args.get("max_frob", 0.28)),
+            primary_protect_k=primary_protect_k,
+            rho_threshold=float(args.get("rho_threshold", 0.0)),
         )
     if name == "flare_nonsigned_protect_messages":
         raw_msgs = args.get("messages")

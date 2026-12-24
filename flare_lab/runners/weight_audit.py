@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mmap
 import os
 import re
@@ -20,21 +21,46 @@ MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB header safety cap
 DEFAULT_MAX_ADAPTER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB file size safety cap
 
 PEFT_RE = re.compile(
-    r"(?:^|\.)layers\.(\d+)\.(.+?)\.lora_([AB])(?:\.default)?\.weight$"
+    r"(?:^|\.)layers\.(\d+)\.(.+?)\.lora_([AB])(?:\.[^.]+)?\.weight$"
 )
 NATIVE_RE = re.compile(
     r"(?:^|\.)blocks\.(\d+)\.(.+?)\.lora_([ab])$"
 )
+_LAYER_KEY_RE = re.compile(r"(?:^|\.)(?:layers|blocks)\.(\d+)\.")
 
 PROJ_ALIASES = {
+    "attn.linears.wq_a": "wq_a",
+    "attn.wq_a": "wq_a",
     "self_attn.q_a_proj": "wq_a",
-    "self_attn.q_b_proj": "wq_b",
+    "attn.linears.wkv": "wkv",
+    "attn.wkv": "wkv",
     "self_attn.kv_a_proj_with_mqa": "wkv",
     "self_attn.kv_b_proj": "wkv_b",
+    "attn.linears.wq_b": "wq_b",
+    "attn.wq_b": "wq_b",
+    "self_attn.q_b_proj": "wq_b",
+    "attn.linears.wo_a": "wo_a",
+    "attn.wo_a": "wo_a",
+    "self_attn.o_a_proj": "wo_a",
+    "attn.linears.wo_b": "wo_b",
+    "attn.wo_b": "wo_b",
+    "self_attn.o_b_proj": "wo_b",
     "self_attn.o_proj": "wo_b",
+    "ffn.shared_experts.w1": "shared.w1",
+    "ffn.shared_experts.gate_proj": "shared.w1",
+    "mlp.shared_experts.w1": "shared.w1",
     "mlp.shared_experts.gate_proj": "shared.w1",
+    "shared_w1": "shared.w1",
+    "ffn.shared_experts.w3": "shared.w3",
+    "ffn.shared_experts.up_proj": "shared.w3",
+    "mlp.shared_experts.w3": "shared.w3",
     "mlp.shared_experts.up_proj": "shared.w3",
+    "shared_w3": "shared.w3",
+    "ffn.shared_experts.w2": "shared.w2",
+    "ffn.shared_experts.down_proj": "shared.w2",
+    "mlp.shared_experts.w2": "shared.w2",
     "mlp.shared_experts.down_proj": "shared.w2",
+    "shared_w2": "shared.w2",
     "mlp.gate_proj": "w1",
     "mlp.up_proj": "w3",
     "mlp.down_proj": "w2",
@@ -83,23 +109,80 @@ def resolve_proj_lookup(
 
 
 def _lookup_pattern(pattern_map: dict[str, Any], layer: int, raw_proj: str, canon_proj: str) -> float | None:
-    if not isinstance(pattern_map, dict):
+    """Resolve PEFT/native `rank_pattern` or `alpha_pattern` via strict dot-boundary matching."""
+    if not isinstance(pattern_map, dict) or not pattern_map:
         return None
-    candidates = [
+    raw_leaf = raw_proj.rsplit(".", 1)[-1]
+    canon_leaf = canon_proj.rsplit(".", 1)[-1]
+
+    # 1. Exact layer-qualified or unscoped key lookup (highest priority)
+    exact_candidates = [
         f"layers.{layer}.{raw_proj}",
         f"model.layers.{layer}.{raw_proj}",
         f"blocks.{layer}.{raw_proj}",
         f"blocks.{layer}.{canon_proj}",
         raw_proj,
         canon_proj,
+        raw_leaf,
+        canon_leaf,
     ]
-    for key in candidates:
+    for key in exact_candidates:
         if key in pattern_map:
             return float(pattern_map[key])
-    for k, v in pattern_map.items():
-        if f".{layer}." in k and (raw_proj in k or canon_proj in k):
-            return float(v)
+
+    # 2. Strict dot-boundary suffix match for layer-qualified entries (e.g. base_model.model.layers.30.self_attn.o_proj)
+    layered_suffixes = (
+        f"layers.{layer}.{raw_proj}",
+        f"blocks.{layer}.{raw_proj}",
+        f"blocks.{layer}.{canon_proj}",
+    )
+    for pat in layered_suffixes:
+        dot_pat = f".{pat}"
+        for k, v in pattern_map.items():
+            if k == pat or k.endswith(dot_pat):
+                return float(v)
+
+    # 3. Strict dot-boundary suffix match for unscoped projection/leaf patterns (never cross-layer!)
+    unscoped_suffixes = (raw_proj, canon_proj, raw_leaf, canon_leaf)
+    for pat in unscoped_suffixes:
+        dot_pat = f".{pat}"
+        for k, v in pattern_map.items():
+            m_layer = _LAYER_KEY_RE.search(k)
+            if m_layer is not None and int(m_layer.group(1)) != layer:
+                continue
+            if k == pat or k.endswith(dot_pat):
+                return float(v)
     return None
+
+
+def _encode_tensor_bytes(arr: np.ndarray, dtype_raw: str) -> tuple[bytes, str]:
+    dtype = str(dtype_raw).upper()
+    if dtype == "BF16":
+        f32 = np.ascontiguousarray(arr, dtype="<f4")
+        u32 = f32.view("<u4")
+        # IEEE-754 round-to-nearest-even FP32 -> BF16 with NaN quietening guard
+        is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+        rounding = ((u32 >> np.uint32(16)) & np.uint32(1)) + np.uint32(0x7FFF)
+        u16 = ((u32 + rounding) >> np.uint32(16)).astype("<u2")
+        if np.any(is_nan):
+            u16 = np.where(is_nan, np.uint16(0x7FC0), u16)
+        return u16.tobytes(), "BF16"
+    if dtype == "F16":
+        return np.ascontiguousarray(arr, dtype="<f2").tobytes(), "F16"
+    if dtype == "F64":
+        return np.ascontiguousarray(arr, dtype="<f8").tobytes(), "F64"
+    return np.ascontiguousarray(arr, dtype="<f4").tobytes(), "F32"
+
+
+def _dtype_itemsize_and_code(dtype_raw: str) -> tuple[int, str]:
+    dtype = str(dtype_raw).upper()
+    if dtype == "BF16":
+        return 2, "BF16"
+    if dtype == "F16":
+        return 2, "F16"
+    if dtype == "F64":
+        return 8, "F64"
+    return 4, "F32"
 
 
 def resolve_adapter_files(adapter_path: Path) -> tuple[Path, Path]:
@@ -126,54 +209,40 @@ def write_safetensors_bf16_safe(
     tensors: dict[str, tuple[np.ndarray, str]],
     metadata: dict[str, str] | None = None,
 ) -> None:
-    """Write safetensors with exact round-to-nearest-even BF16 support and zero Torch dependency."""
+    """Stream-write safetensors with exact round-to-nearest-even BF16 support and zero Torch dependency."""
+    sorted_keys = sorted(tensors)
     header: dict[str, Any] = {}
     if metadata:
         header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
-    chunks: list[bytes] = []
+
+    # Pass 1: compute exact header offsets without holding encoded byte copies in RAM
     offset = 0
-    for key in sorted(tensors):
+    for key in sorted_keys:
         arr, dtype_raw = tensors[key]
-        dtype = str(dtype_raw).upper()
-        if dtype == "BF16":
-            f32 = np.ascontiguousarray(arr, dtype="<f4")
-            u32 = f32.view("<u4")
-            # IEEE-754 round-to-nearest-even FP32 -> BF16 with NaN quietening guard
-            is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
-            rounding = ((u32 >> np.uint32(16)) & np.uint32(1)) + np.uint32(0x7FFF)
-            u16 = ((u32 + rounding) >> np.uint32(16)).astype("<u2")
-            if np.any(is_nan):
-                u16 = np.where(is_nan, np.uint16(0x7FC0), u16)
-            raw = u16.tobytes()
-            dt_str = "BF16"
-        elif dtype == "F16":
-            raw = np.ascontiguousarray(arr, dtype="<f2").tobytes()
-            dt_str = "F16"
-        elif dtype == "F64":
-            raw = np.ascontiguousarray(arr, dtype="<f8").tobytes()
-            dt_str = "F64"
-        else:
-            raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
-            dt_str = "F32"
+        itemsize, dt_str = _dtype_itemsize_and_code(dtype_raw)
+        nbytes = int(arr.size) * itemsize
         header[key] = {
             "dtype": dt_str,
             "shape": list(arr.shape),
-            "data_offsets": [offset, offset + len(raw)],
+            "data_offsets": [offset, offset + nbytes],
         }
-        chunks.append(raw)
-        offset += len(raw)
+        offset += nbytes
 
     hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     pad = (8 - (len(hdr_bytes) % 8)) % 8
     hdr_bytes += b" " * pad
+
+    # Pass 2: stream-encode and write one tensor at a time atomically
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         with tmp_path.open("wb") as fh:
             fh.write(len(hdr_bytes).to_bytes(8, "little"))
             fh.write(hdr_bytes)
-            for chunk in chunks:
-                fh.write(chunk)
+            for key in sorted_keys:
+                arr, dtype_raw = tensors[key]
+                raw, _ = _encode_tensor_bytes(arr, dtype_raw)
+                fh.write(raw)
         tmp_path.replace(path)
     except Exception:
         if tmp_path.exists():
@@ -319,6 +388,7 @@ def load_lora_modules(
     default_r = float(cfg.get("r", cfg.get("rank", 0)) or 0)
     default_alpha = cfg.get("lora_alpha")
     direct_scale = cfg.get("lora_scale")
+    use_rslora = bool(cfg.get("use_rslora", False))
     alpha_pat = cfg.get("alpha_pattern") or {}
     rank_pat = cfg.get("rank_pattern") or {}
 
@@ -328,24 +398,30 @@ def load_lora_modules(
             continue
         a_mat = np.asarray(ab["A"], dtype=np.float64)
         b_mat = np.asarray(ab["B"], dtype=np.float64)
+        if a_mat.ndim != 2 or b_mat.ndim != 2 or a_mat.shape[0] != b_mat.shape[1]:
+            raise ValueError(
+                f"Invalid LoRA shapes on L{layer}.{canon_proj}: "
+                f"A={a_mat.shape}, B={b_mat.shape} (expected 2D [r, d_in] & [d_out, r])"
+            )
         r = int(a_mat.shape[0])
 
         if override_scale is not None:
             scale = float(override_scale)
-            alpha = scale * r
+            alpha = scale * (math.sqrt(max(r, 1.0)) if use_rslora else max(r, 1.0))
         else:
             pat_a = _lookup_pattern(alpha_pat, layer, raw_proj, canon_proj)
             pat_r = _lookup_pattern(rank_pat, layer, raw_proj, canon_proj)
             eff_r = pat_r or default_r or float(r)
+            denom = math.sqrt(max(eff_r, 1.0)) if use_rslora else max(eff_r, 1.0)
             if pat_a is not None:
                 alpha = pat_a
-                peft_scale = alpha / max(eff_r, 1.0)
+                peft_scale = alpha / denom
             elif default_alpha is not None:
                 alpha = float(default_alpha)
-                peft_scale = alpha / max(eff_r, 1.0)
+                peft_scale = alpha / denom
             elif direct_scale is not None:
                 peft_scale = float(direct_scale)
-                alpha = peft_scale * eff_r
+                alpha = peft_scale * denom
             else:
                 alpha = float(r)
                 peft_scale = 1.0

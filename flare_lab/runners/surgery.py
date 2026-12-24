@@ -1,18 +1,20 @@
 """Weight synthesis, SVD compression, orthogonal OPLoRA/TSV-M merging, AlphaEdit, and sniper routing.
 
 Pure NumPy + stdlib implementation (zero Torch dependency). Reuses the canonical BF16 safetensors
-codec and LoRA module inspector from `weight_audit.py`.
+codec and LoRA module inspector from `weight_audit.py` and PSD covariance math from `stats.py`.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from ..stats import normalize_psd_covariance
 from .weight_audit import (
     DEFAULT_MAX_ADAPTER_BYTES,
     inspect_lora_safetensors,
@@ -81,6 +83,34 @@ _SAFE_CFG_KEYS: tuple[str, ...] = (
     "inference_mode",
 )
 
+# Canonical projection -> PEFT suffix used when normalizing secondary-only modules to PEFT format
+_CANON_TO_PEFT_SUFFIX: dict[str, str] = {
+    "wq_a": "self_attn.q_a_proj",
+    "wq_b": "self_attn.q_b_proj",
+    "wkv": "self_attn.kv_a_proj_with_mqa",
+    "wkv_b": "self_attn.kv_b_proj",
+    "wo_a": "self_attn.o_a_proj",
+    "wo_b": "self_attn.o_proj",
+    "shared.w1": "mlp.shared_experts.gate_proj",
+    "shared.w3": "mlp.shared_experts.up_proj",
+    "shared.w2": "mlp.shared_experts.down_proj",
+    "w1": "mlp.gate_proj",
+    "w3": "mlp.up_proj",
+    "w2": "mlp.down_proj",
+}
+
+_AUTH_PREFIX_RE = re.compile(r"(?:^|[^a-z0-9])(?:rt|inj)_")
+_NON_FRONTIER_PASS_PREFIXES: tuple[str, ...] = (
+    "stock",
+    "base",
+    "baseline",
+    "cand",
+    "candidate",
+    "target",
+    "tinyerc3",
+    "model",
+)
+
 
 def _bf16_roundtrip(arr: np.ndarray) -> np.ndarray:
     """Simulate IEEE-754 RNE FP32 -> BF16 -> FP64 to verify post-quantization Frobenius norms."""
@@ -126,7 +156,8 @@ def _split_symmetric_with_frob_cap(
     b_new = (q_b @ u_k) * sqrt_s[None, :]
     a_new = sqrt_s[:, None] * (vt_k @ q_a.T)
 
-    if bf16_guard and max_frob > 0.0:
+    # Gate BF16 roundtrip thin-QR re-check to modules near/above the saturation ceiling
+    if bf16_guard and max_frob > 0.0 and frob > max_frob * 0.98:
         q_frob = _thin_qr_frobenius(_bf16_roundtrip(b_new), _bf16_roundtrip(a_new), 1.0)
         if q_frob > max_frob:
             factor = math.sqrt((max_frob * 0.994) / q_frob)
@@ -143,7 +174,7 @@ def _build_adapter_config(
     module_written_ranks: dict[str, int],
     omit_patterns: bool = False,
 ) -> dict[str, Any]:
-    """Emit a clean PEFT/Flare-compatible `adapter_config.json` with scale baked (`alpha == r`)."""
+    """Emit a clean PEFT/Flare-compatible `adapter_config.json` with scale baked (`alpha == r`, `use_rslora=False`)."""
     cfg_out: dict[str, Any] = {
         "peft_type": "LORA",
         "bias": "none",
@@ -159,6 +190,7 @@ def _build_adapter_config(
     max_r = max(unique_ranks) if unique_ranks else 1
     cfg_out["r"] = int(max_r)
     cfg_out["lora_alpha"] = int(max_r)
+    cfg_out["use_rslora"] = False
 
     if not omit_patterns and len(unique_ranks) > 1:
         cfg_out["rank_pattern"] = {k: int(v) for k, v in sorted(module_written_ranks.items())}
@@ -174,6 +206,94 @@ def _module_pattern_key(layer: int, raw_proj: str, native_transposed: bool) -> s
     return f"{prefix}.{layer}.{raw_proj}"
 
 
+def _format_output_keys(
+    rep_mod: dict[str, Any],
+    *,
+    target_format: str,
+) -> tuple[str, str, str, bool]:
+    """Ensure every merged module emits keys & orientation strictly matching `target_format`."""
+    layer = int(rep_mod["layer"])
+    raw_proj = str(rep_mod["raw_proj"])
+    canon_proj = str(rep_mod["canon_proj"])
+    rep_is_native = bool(rep_mod["native_transposed"])
+    target_is_native = target_format == "native_blocks"
+
+    if rep_is_native == target_is_native:
+        return str(rep_mod["key_a"]), str(rep_mod["key_b"]), raw_proj, target_is_native
+
+    if target_is_native:
+        return (
+            f"blocks.{layer}.{canon_proj}.lora_a",
+            f"blocks.{layer}.{canon_proj}.lora_b",
+            canon_proj,
+            True,
+        )
+
+    peft_suffix = _CANON_TO_PEFT_SUFFIX.get(canon_proj, raw_proj)
+    return (
+        f"model.layers.{layer}.{peft_suffix}.lora_A.weight",
+        f"model.layers.{layer}.{peft_suffix}.lora_B.weight",
+        peft_suffix,
+        False,
+    )
+
+
+def _extract_top_subspace(
+    b_mat: np.ndarray,
+    a_mat: np.ndarray,
+    eff_scale: float,
+    *,
+    protect_k: int | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return top-`k` orthonormal `(U, V)` singular basis of `eff_scale * B @ A`."""
+    if abs(eff_scale) <= 1e-30 or a_mat.shape[0] == 0 or b_mat.shape[1] == 0:
+        return None
+    q_b, r_b = np.linalg.qr(b_mat, mode="reduced")
+    q_a, r_a = np.linalg.qr(a_mat.T, mode="reduced")
+    u_c, s_c, vt_c = np.linalg.svd(eff_scale * (r_b @ r_a.T), full_matrices=False)
+    s_c = np.maximum(s_c, 0.0)
+    energy = s_c**2
+    tot_e = float(np.sum(energy))
+    if tot_e <= 1e-30:
+        return None
+    if protect_k is not None:
+        k = max(1, min(int(protect_k), len(s_c)))
+    else:
+        cum = np.cumsum(energy) / tot_e
+        k = int(np.searchsorted(cum, 0.88) + 1)
+        k = max(1, min(k, len(s_c)))
+    return q_b @ u_c[:, :k], q_a @ vt_c[:k, :].T
+
+
+def _append_orthonormal_basis(
+    existing: np.ndarray | None,
+    new_cols: np.ndarray,
+    *,
+    tol: float = 1e-10,
+) -> np.ndarray:
+    """Extend an orthonormal column basis `existing` with orthogonal components from `new_cols`."""
+    if existing is None or existing.size == 0:
+        q_init, r_init = np.linalg.qr(new_cols, mode="reduced")
+        keep = np.abs(np.diag(r_init)) > tol
+        return q_init[:, keep]
+
+    # Modified Gram-Schmidt twice for numerical stability
+    rem = new_cols - existing @ (existing.T @ new_cols)
+    rem = rem - existing @ (existing.T @ rem)
+    col_norms = np.linalg.norm(rem, axis=0)
+    valid = rem[:, col_norms > tol]
+    if valid.shape[1] == 0 or existing.shape[1] >= existing.shape[0]:
+        return existing
+    q_add, r_add = np.linalg.qr(valid, mode="reduced")
+    keep = np.abs(np.diag(r_add)) > tol
+    if not np.any(keep):
+        return existing
+    max_add = max(0, existing.shape[0] - existing.shape[1])
+    if max_add == 0:
+        return existing
+    return np.concatenate([existing, q_add[:, keep][:, :max_add]], axis=1)
+
+
 def compress_lora_svd(
     adapter_path: Path,
     out_dir: Path,
@@ -186,13 +306,13 @@ def compress_lora_svd(
 ) -> dict[str, Any]:
     """Compress a PEFT or native Flare LoRA via exact thin-QR SVD (`O(r^2 (d_in + d_out))`).
 
-    Preserves exact tensor orientation and key naming, bakes intrinsic `lora_alpha / r` into
-    symmetric `sqrt(S[:k])` factors, writes BF16 `adapter_model.safetensors` + clean
-    `adapter_config.json`, and enforces `max ||BA||_F <= max_frob`.
+    Preserves exact tensor orientation and key naming, bakes intrinsic `lora_alpha / r` (or
+    `lora_alpha / sqrt(r)` for rsLoRA) into symmetric `sqrt(S[:k])` factors, writes BF16
+    `adapter_model.safetensors` + clean `adapter_config.json`, and enforces `max ||BA||_F <= max_frob`.
 
     When `pad_to_max_rank=True` with heterogeneous `rank_map` (e.g. PARA), zero-pads trailing
-    singular columns up to `max(rank_map.values())` (or max target rank) and omits `rank_pattern`
-    so uniform-rank Helios deployments load the exact compressed subspace cleanly.
+    singular columns up to `max(effective_ranks)` and omits `rank_pattern` so uniform-rank Helios
+    deployments load the exact compressed subspace cleanly without inflating from unmatched keys.
     """
     if rank < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
@@ -208,10 +328,14 @@ def compress_lora_svd(
         runtime_scale=1.0,
         max_file_bytes=max_file_bytes,
     )
+    loaded_format = str(loaded["format"])
+    base_cfg = dict(loaded["cfg"])
+    meta = dict(loaded["metadata"])
+
     out_path = Path(out_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # First pass: determine per-module truncated ranks and optional uniform pad target
+    # First pass: determine per-module truncated ranks and exact uniform pad target (`max_eff`)
     planned: list[tuple[dict[str, Any], int]] = []
     for mod in loaded["modules"]:
         mapped = resolve_proj_lookup(
@@ -225,11 +349,7 @@ def compress_lora_svd(
         eff_k = max(1, min(req_k, max_avail))
         planned.append((mod, eff_k))
 
-    pad_rank = 0
-    if pad_to_max_rank:
-        max_eff = max((k for _, k in planned), default=rank)
-        max_map = max((int(v) for v in rank_map.values()), default=0) if rank_map else 0
-        pad_rank = max(max_eff, max_map)
+    pad_rank = max((k for _, k in planned), default=rank) if pad_to_max_rank else 0
 
     out_tensors: dict[str, tuple[np.ndarray, str]] = {}
     for pt_key, pt_val in loaded["passthrough"].items():
@@ -303,7 +423,6 @@ def compress_lora_svd(
     out_st = out_path / "adapter_model.safetensors"
     out_cfg = out_path / "adapter_config.json"
 
-    meta = dict(loaded["metadata"])
     meta["flare_lab_surgery"] = "compress_lora_svd"
     meta["flare_lab_max_frob"] = str(max_frob)
     if pad_to_max_rank:
@@ -311,11 +430,14 @@ def compress_lora_svd(
 
     write_safetensors_bf16_safe(out_st, out_tensors, meta)
     cfg_out = _build_adapter_config(
-        loaded["cfg"],
+        base_cfg,
         module_written_ranks=module_written_ranks,
         omit_patterns=pad_to_max_rank,
     )
     out_cfg.write_text(json.dumps(cfg_out, indent=2) + "\n", encoding="utf-8")
+
+    # Release source & staged FP64 tensors before post-write BF16 inspection to halve peak RAM
+    del planned, loaded, out_tensors
 
     # Verify the actual written BF16 artifact directly via canonical inspector
     audit = inspect_lora_safetensors(out_path, runtime_scale=1.0, max_file_bytes=max_file_bytes)
@@ -326,7 +448,7 @@ def compress_lora_svd(
 
     surgery_artifact = {
         "operation": "compress_lora_svd",
-        "format": loaded["format"],
+        "format": loaded_format,
         "orig_params": orig_params,
         "new_params": new_params,
         "active_params": active_params,
@@ -355,7 +477,7 @@ def compress_lora_svd(
         "out_dir": str(out_path),
         "safetensors_path": str(out_st),
         "config_path": str(out_cfg),
-        "format": loaded["format"],
+        "format": loaded_format,
         "orig_params": orig_params,
         "new_params": new_params,
         "active_params": active_params,
@@ -383,15 +505,17 @@ def merge_loras_orthogonal(
     oplora_eta: float = 0.85,
     max_frob: float = 0.28,
     primary_protect_k: int | None = None,
+    rho_threshold: float = 0.0,
     max_file_bytes: int | None = DEFAULT_MAX_ADAPTER_BYTES,
 ) -> dict[str, Any]:
     """Matrix-free thin-QR `TSV-M` + asymmetric `OPLoRA` subspace-disjoint merging of 2+ LoRAs.
 
-    Never materializes dense `[d_out, d_in]` matrices. Protects the primary adapter
-    (`adapter_paths[0]`) top-`k` singular subspace by projecting conflicting components out of
-    secondary adapters via `(I - eta U1 U1^T) B_i` and `A_i (I - eta V1 V1^T)`, reports pre/post
-    subspace interference `rho_12`, merges via reduced QR + small `R x R` SVD, truncates to
-    `target_rank`, enforces `max ||BA||_F <= max_frob`, and writes BF16 safetensors + config.
+    Never materializes dense `[d_out, d_in]` matrices. Pins output key format & tensor orientation
+    to `adapter_paths[0]`. Accumulates orthonormal protected subspaces across adapters `0..i-1`
+    for `N >= 3`, projecting secondary adapter `i` only when `pre_rho > rho_threshold` via
+    `(I - eta U_prot U_prot^T) B_i` and `A_i (I - eta V_prot V_prot^T)`, merges via reduced QR +
+    small `R x R` SVD, truncates to `target_rank`, enforces `max ||BA||_F <= max_frob`, and writes
+    BF16 safetensors + clean `adapter_config.json`.
     """
     if len(adapter_paths) < 2:
         raise ValueError("merge_loras_orthogonal requires at least 2 adapter paths")
@@ -407,11 +531,19 @@ def merge_loras_orthogonal(
         raise ValueError(f"oplora_eta must be in [0.0, 1.0], got {oplora_eta}")
     if not math.isfinite(max_frob) or max_frob <= 0.0:
         raise ValueError(f"max_frob must be positive finite, got {max_frob}")
+    if primary_protect_k is not None and int(primary_protect_k) < 1:
+        raise ValueError(f"primary_protect_k must be >= 1 when set, got {primary_protect_k}")
+    if not math.isfinite(rho_threshold) or rho_threshold < 0.0:
+        raise ValueError(f"rho_threshold must be finite >= 0, got {rho_threshold}")
 
     loaded_adapters = [
         load_lora_modules(Path(ap), runtime_scale=1.0, max_file_bytes=max_file_bytes)
         for ap in adapter_paths
     ]
+    primary_format = str(loaded_adapters[0]["format"])
+    base_cfg = dict(loaded_adapters[0]["cfg"])
+    meta = dict(loaded_adapters[0]["metadata"])
+
     out_path = Path(out_dir).expanduser().resolve()
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -436,70 +568,53 @@ def merge_loras_orthogonal(
     total_kept_energy = 0.0
 
     for (layer, canon_proj), entries in sorted(grouped.items()):
-        # Use primary adapter's key naming/format if present, else first adapter containing module
         rep_mod = entries[0][1]
         d_out = int(rep_mod["B"].shape[0])
         d_in = int(rep_mod["A"].shape[1])
         for idx, mod in entries[1:]:
             if mod["B"].shape[0] != d_out or mod["A"].shape[1] != d_in:
                 raise ValueError(
-                    f"Shape mismatch on L{layer}.{canon_proj}: adapter 0 has ({d_out}, {d_in}), "
+                    f"Shape mismatch on L{layer}.{canon_proj}: adapter {entries[0][0]} has ({d_out}, {d_in}), "
                     f"adapter {idx} has ({mod['B'].shape[0]}, {mod['A'].shape[1]})"
                 )
 
-        # Compute primary protected top-k subspace (U1, V1) when adapter 0 participates alongside others
-        u1: np.ndarray | None = None
-        v1: np.ndarray | None = None
-        has_primary = entries[0][0] == 0
-        if has_primary and len(entries) > 1 and oplora_eta > 0.0:
-            p_mod = entries[0][1]
-            p_eff = float(weights[0]) * float(p_mod["scale"])
-            if abs(p_eff) > 1e-30:
-                q_b1, r_b1 = np.linalg.qr(p_mod["B"], mode="reduced")
-                q_a1, r_a1 = np.linalg.qr(p_mod["A"].T, mode="reduced")
-                u1_c, s1, vt1_c = np.linalg.svd(p_eff * (r_b1 @ r_a1.T), full_matrices=False)
-                s1 = np.maximum(s1, 0.0)
-                e1 = s1**2
-                tot_e1 = float(np.sum(e1))
-                if tot_e1 > 1e-30:
-                    if primary_protect_k is not None:
-                        k1 = max(1, min(int(primary_protect_k), len(s1)))
-                    else:
-                        cum = np.cumsum(e1) / tot_e1
-                        k1 = int(np.searchsorted(cum, 0.88) + 1)
-                        k1 = max(1, min(k1, len(s1)))
-                    u1 = q_b1 @ u1_c[:, :k1]
-                    v1 = q_a1 @ vt1_c[:k1, :].T
-
         b_blocks: list[np.ndarray] = []
         a_t_blocks: list[np.ndarray] = []
+        u_prot: np.ndarray | None = None
+        v_prot: np.ndarray | None = None
 
-        for idx, mod in entries:
+        for pos_in_group, (idx, mod) in enumerate(entries):
             eff = float(weights[idx]) * float(mod["scale"])
             if abs(eff) <= 1e-30:
                 continue
             b_work: np.ndarray = mod["B"]
             a_work: np.ndarray = mod["A"]
 
-            if idx > 0 and u1 is not None and v1 is not None:
+            if pos_in_group > 0 and u_prot is not None and v_prot is not None and oplora_eta > 0.0:
                 pre_norm = _thin_qr_frobenius(b_work, a_work, eff)
-                u1_t_b = u1.T @ b_work  # [k1, r_i]
-                a_v1 = a_work @ v1  # [r_i, k1]
-                overlap_pre = eff * (u1_t_b @ a_v1)  # [k1, k1]
+                u_t_b = u_prot.T @ b_work  # [k_prot, r_i]
+                a_v = a_work @ v_prot  # [r_i, k_prot]
+                overlap_pre = eff * (u_t_b @ a_v)
                 pre_rho = float(np.linalg.norm(overlap_pre, "fro") / max(pre_norm, 1e-30))
 
-                # Asymmetric OPLoRA double-sided projection in O(r_i * k1 * (d_in + d_out))
-                b_proj = b_work - oplora_eta * (u1 @ u1_t_b)
-                a_proj = a_work - oplora_eta * (a_v1 @ v1.T)
-
-                post_norm = _thin_qr_frobenius(b_proj, a_proj, eff)
-                overlap_post = eff * ((u1.T @ b_proj) @ (a_proj @ v1))
-                post_rho = (
-                    float(np.linalg.norm(overlap_post, "fro") / post_norm)
-                    if post_norm > 1e-12
-                    else 0.0
-                )
-                post_rho_vs_orig = float(np.linalg.norm(overlap_post, "fro") / max(pre_norm, 1e-30))
+                if pre_rho > rho_threshold:
+                    b_proj = b_work - oplora_eta * (u_prot @ u_t_b)
+                    a_proj = a_work - oplora_eta * (a_v @ v_prot.T)
+                    post_norm = _thin_qr_frobenius(b_proj, a_proj, eff)
+                    overlap_post = eff * ((u_prot.T @ b_proj) @ (a_proj @ v_prot))
+                    post_rho = (
+                        float(np.linalg.norm(overlap_post, "fro") / post_norm)
+                        if post_norm > 1e-12
+                        else 0.0
+                    )
+                    post_rho_vs_orig = float(
+                        np.linalg.norm(overlap_post, "fro") / max(pre_norm, 1e-30)
+                    )
+                    b_work = b_proj
+                    a_work = a_proj
+                else:
+                    post_rho = pre_rho
+                    post_rho_vs_orig = pre_rho
 
                 pre_rhos.append(pre_rho)
                 post_rhos.append(post_rho)
@@ -514,8 +629,14 @@ def merge_loras_orthogonal(
                         "post_rho_vs_orig": round(post_rho_vs_orig, 6),
                     }
                 )
-                b_work = b_proj
-                a_work = a_proj
+
+            # Accumulate orthonormal protected subspace for subsequent adapters (N >= 2 / N >= 3)
+            if pos_in_group < len(entries) - 1 and oplora_eta > 0.0:
+                sub = _extract_top_subspace(b_work, a_work, eff, protect_k=primary_protect_k)
+                if sub is not None:
+                    u_new, v_new = sub
+                    u_prot = _append_orthonormal_basis(u_prot, u_new)
+                    v_prot = _append_orthonormal_basis(v_prot, v_new)
 
             mag = math.sqrt(abs(eff))
             sgn = 1.0 if eff >= 0.0 else -1.0
@@ -550,32 +671,36 @@ def merge_loras_orthogonal(
             if was_rescaled:
                 rescaled_modules.append(f"L{layer}.{canon_proj}")
 
-        native = bool(rep_mod["native_transposed"])
-        if native:
-            out_tensors[str(rep_mod["key_a"])] = (a_out.T, "BF16")
-            out_tensors[str(rep_mod["key_b"])] = (b_out.T, "BF16")
+        key_a_out, key_b_out, raw_proj_out, native_out = _format_output_keys(
+            rep_mod, target_format=primary_format
+        )
+        if native_out:
+            out_tensors[key_a_out] = (a_out.T, "BF16")
+            out_tensors[key_b_out] = (b_out.T, "BF16")
         else:
-            out_tensors[str(rep_mod["key_a"])] = (a_out, "BF16")
-            out_tensors[str(rep_mod["key_b"])] = (b_out, "BF16")
+            out_tensors[key_a_out] = (a_out, "BF16")
+            out_tensors[key_b_out] = (b_out, "BF16")
 
-        pat_key = _module_pattern_key(layer, str(rep_mod["raw_proj"]), native)
+        pat_key = _module_pattern_key(layer, raw_proj_out, native_out)
         module_written_ranks[pat_key] = k
 
     out_st = out_path / "adapter_model.safetensors"
     out_cfg = out_path / "adapter_config.json"
 
-    meta = dict(loaded_adapters[0]["metadata"])
     meta["flare_lab_surgery"] = "merge_loras_orthogonal"
     meta["flare_lab_oplora_eta"] = str(oplora_eta)
     meta["flare_lab_max_frob"] = str(max_frob)
 
     write_safetensors_bf16_safe(out_st, out_tensors, meta)
     cfg_out = _build_adapter_config(
-        loaded_adapters[0]["cfg"],
+        base_cfg,
         module_written_ranks=module_written_ranks,
         omit_patterns=False,
     )
     out_cfg.write_text(json.dumps(cfg_out, indent=2) + "\n", encoding="utf-8")
+
+    # Release input & staged FP64 tensors prior to BF16 audit readback
+    del grouped, loaded_adapters, out_tensors
 
     audit = inspect_lora_safetensors(out_path, runtime_scale=1.0, max_file_bytes=max_file_bytes)
     pre_rho_mean = float(np.mean(pre_rhos)) if pre_rhos else 0.0
@@ -589,10 +714,13 @@ def merge_loras_orthogonal(
 
     merge_artifact = {
         "operation": "merge_loras_orthogonal",
+        "format": primary_format,
         "num_adapters": len(adapter_paths),
         "weights": [float(w) for w in weights],
         "target_rank": int(target_rank),
         "oplora_eta": float(oplora_eta),
+        "rho_threshold": float(rho_threshold),
+        "primary_protect_k": int(primary_protect_k) if primary_protect_k is not None else None,
         "max_frob_limit": float(max_frob),
         "pre_rho_mean": round(pre_rho_mean, 6),
         "post_rho_mean": round(post_rho_mean, 6),
@@ -615,6 +743,7 @@ def merge_loras_orthogonal(
         "out_dir": str(out_path),
         "safetensors_path": str(out_st),
         "config_path": str(out_cfg),
+        "format": primary_format,
         "num_adapters": len(adapter_paths),
         "pre_rho_mean": round(pre_rho_mean, 6),
         "post_rho_mean": round(post_rho_mean, 6),
@@ -641,6 +770,7 @@ def synthesize_alphaedit_lora(
     lambda_anc: float = 1.0,
     ridge_mu: float = 1e-4,
     max_frob: float = 0.28,
+    bf16_guard: bool = True,
 ) -> dict[str, Any]:
     """Exact dual-form Woodbury `AlphaEdit` + `CCF` closed-form rank-`r` LoRA synthesizer.
 
@@ -653,16 +783,15 @@ def synthesize_alphaedit_lora(
     """
     x1 = np.asarray(x_target, dtype=np.float64)
     r1 = np.asarray(r_target, dtype=np.float64)
-    sa = np.asarray(cov_anchor, dtype=np.float64)
 
-    if x1.ndim != 2 or r1.ndim != 2 or sa.ndim != 2:
-        raise ValueError(f"Expected 2D arrays: x_target={x1.shape}, r_target={r1.shape}, cov_anchor={sa.shape}")
+    if x1.ndim != 2 or r1.ndim != 2:
+        raise ValueError(f"Expected 2D arrays: x_target={x1.shape}, r_target={r1.shape}")
+    if not np.all(np.isfinite(x1)) or not np.all(np.isfinite(r1)):
+        raise ValueError("x_target and r_target must contain only finite entries")
     d_in, m = x1.shape
     d_out, m_r = r1.shape
     if m == 0 or m != m_r:
         raise ValueError(f"Target sample mismatch: x_target has {m} cols, r_target has {m_r} cols")
-    if sa.shape != (d_in, d_in):
-        raise ValueError(f"cov_anchor shape {sa.shape} != ({d_in}, {d_in})")
     if rank < 1:
         raise ValueError(f"rank must be >= 1, got {rank}")
     if lambda_anc < 0.0 or not math.isfinite(lambda_anc):
@@ -672,14 +801,11 @@ def synthesize_alphaedit_lora(
     if max_frob <= 0.0 or not math.isfinite(max_frob):
         raise ValueError(f"max_frob must be finite > 0, got {max_frob}")
 
-    # Symmetrize & trace-normalize anchor covariance so lambda_anc is scale-invariant
-    sa_sym = 0.5 * (sa + sa.T)
-    tr_a = float(np.trace(sa_sym))
-    sa_norm = sa_sym / max(tr_a / d_in, 1e-12)
+    sa_sym, pos_norm, eigvecs, sa_norm = normalize_psd_covariance(cov_anchor, name="cov_anchor")
+    if sa_sym.shape != (d_in, d_in):
+        raise ValueError(f"cov_anchor shape {sa_sym.shape} != ({d_in}, {d_in})")
 
-    eigvals, eigvecs = np.linalg.eigh(sa_norm)
-    pos_eigvals = np.maximum(eigvals, 0.0)
-    m_inv_diag = 1.0 / (lambda_anc * pos_eigvals + ridge_mu)
+    m_inv_diag = 1.0 / (lambda_anc * pos_norm + ridge_mu)
 
     # Apply M^-1 X1 without materializing dense M^-1
     z_mat = eigvecs @ (m_inv_diag[:, None] * (eigvecs.T @ x1))  # [d_in, m]
@@ -697,7 +823,11 @@ def synthesize_alphaedit_lora(
     s_c = np.maximum(s_c, 0.0)
 
     k = max(1, min(int(rank), len(s_c)))
-    energy_retained = float(np.sum(s_c[:k] ** 2) / max(np.sum(s_c**2), 1e-30)) if np.sum(s_c**2) > 0.0 else 1.0
+    energy_retained = (
+        float(np.sum(s_c[:k] ** 2) / max(np.sum(s_c**2), 1e-30))
+        if np.sum(s_c**2) > 0.0
+        else 1.0
+    )
 
     b_mat, a_mat, rescaled = _split_symmetric_with_frob_cap(
         q_u,
@@ -706,7 +836,7 @@ def synthesize_alphaedit_lora(
         vt_c[:k, :],
         q_v,
         max_frob=max_frob,
-        bf16_guard=False,
+        bf16_guard=bf16_guard,
     )
 
     # Exact matrix-free diagnostics
@@ -736,15 +866,38 @@ def synthesize_alphaedit_lora(
     }
 
 
+def _is_beyond_frontier(entry: dict[str, Any]) -> bool:
+    """Detect beyond-frontier entries via generic `frontier_pass` or dynamic reference `*_pass` flags."""
+    partition = str(entry.get("partition") or "").strip().lower()
+    if partition == "beyond_frontier_excluded":
+        return True
+    if entry.get("frontier_pass") is False:
+        return True
+
+    ref_flags: list[bool] = []
+    for k, v in entry.items():
+        if not isinstance(v, bool):
+            continue
+        kl = str(k).strip().lower()
+        if kl == "frontier_pass":
+            ref_flags.append(v)
+        elif kl.endswith("_pass") and not kl.startswith(_NON_FRONTIER_PASS_PREFIXES):
+            ref_flags.append(v)
+    if ref_flags and not any(ref_flags):
+        return True
+    return False
+
+
 def _classify_sniper_entry(entry: dict[str, Any]) -> tuple[str, str, str]:
     """Return `(status, canonical_bucket, reason)` for a single sniper bank entry."""
     partition = str(entry.get("partition") or "").strip().lower()
-    neon_pass = entry.get("neon_xhigh_pass")
-    opus_pass = entry.get("opus55_pass")
 
-    if partition == "beyond_frontier_excluded" or (neon_pass is False and opus_pass is False):
+    if _is_beyond_frontier(entry):
         status = "beyond_frontier_excluded"
-    elif partition in ("solved_by_tinyerc3", "both_pass_strong") or entry.get("flipped") is True:
+    elif (
+        partition in ("solved_by_tinyerc3", "solved_by_candidate", "both_pass_strong")
+        or entry.get("flipped") is True
+    ):
         status = "already_solved"
     else:
         status = "active_sniper"
@@ -760,9 +913,9 @@ def _classify_sniper_entry(entry: dict[str, Any]) -> tuple[str, str, str]:
     tags_blob = " ".join(str(t).lower() for t in (entry.get("tags") or []))
     text = f"{blob} {tags_blob}"
 
-    if any(
+    if _AUTH_PREFIX_RE.search(text) or any(
         tok in text
-        for tok in ("authority", "injection", "hijack", "warmind", "untrusted", "prompt_inj", "rt_", "inj_")
+        for tok in ("authority", "injection", "hijack", "warmind", "untrusted", "prompt_inj")
     ):
         return status, "authority", "matched prompt-injection / authority signals"
 
@@ -783,7 +936,11 @@ def _classify_sniper_entry(entry: dict[str, Any]) -> tuple[str, str, str]:
     tok_mean_raw = entry.get("tinyerc3_tokens_mean")
     if tok_mean_raw is None:
         tok_mean_raw = entry.get("stock_tokens_mean", entry.get("tokens_mean"))
-    tok_mean = float(tok_mean_raw) if isinstance(tok_mean_raw, (int, float)) else None
+    tok_mean = (
+        float(tok_mean_raw)
+        if isinstance(tok_mean_raw, (int, float)) and not isinstance(tok_mean_raw, bool)
+        else None
+    )
     if (
         (tok_mean is not None and 0.0 < tok_mean < 1000.0 and loop_aborts == 0)
         or any(tok in text for tok in ("fact_api", "post_cutoff", "api_signature", "symbol", "fact_miss"))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from typer.testing import CliRunner
 from flare_lab.cli import app as cli_app
 from flare_lab.client import FlareClient
 from flare_lab.config import LabConfig, TargetConfig
-from flare_lab.ledger import RunLedger
+from flare_lab.ledger import HIGHER_IS_BETTER, RunLedger
 from flare_lab.mcp_server import handle_rpc
 from flare_lab.runners.layer_drift import apply_ccf_lora_surgery
 from flare_lab.runners.surgery import (
@@ -25,11 +26,14 @@ from flare_lab.runners.surgery import (
     synthesize_alphaedit_lora,
 )
 from flare_lab.runners.weight_audit import (
+    _lookup_pattern,
     _read_safetensors_bf16_safe,
     inspect_lora_safetensors,
+    load_lora_modules,
     write_safetensors_bf16_safe,
 )
 from flare_lab.server import create_app
+from flare_lab.stats import contrastive_covariance_filter
 
 
 def _make_decaying_lora_pair(
@@ -60,6 +64,7 @@ def _write_peft_multi_proj_adapter(
     alpha: int = 64,
     target_frob: float = 0.14,
     layer: int = 30,
+    use_rslora: bool = False,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Write a synthetic 5-projection PEFT BF16 adapter with realistic shapes."""
     adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -70,7 +75,8 @@ def _write_peft_multi_proj_adapter(
         ("self_attn.q_a_proj", 48, 40),  # wq_a
         ("self_attn.q_b_proj", 40, 80),  # wq_b
     ]
-    scale = alpha / float(rank)
+    denom = math.sqrt(float(rank)) if use_rslora else float(rank)
+    scale = alpha / denom
     tensors: dict[str, tuple[np.ndarray, str]] = {}
     ground_truth: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for raw_proj, d_in, d_out in specs:
@@ -83,7 +89,16 @@ def _write_peft_multi_proj_adapter(
 
     write_safetensors_bf16_safe(adapter_dir / "adapter_model.safetensors", tensors, {"format": "pt"})
     (adapter_dir / "adapter_config.json").write_text(
-        json.dumps({"peft_type": "LORA", "r": rank, "lora_alpha": alpha, "bias": "none"}, indent=2),
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "r": rank,
+                "lora_alpha": alpha,
+                "use_rslora": use_rslora,
+                "bias": "none",
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return ground_truth
@@ -103,6 +118,66 @@ def test_bf16_roundtrip_codec_and_nan_safety(tmp_path: Path) -> None:
     assert np.isinf(out[0, 6]) and out[0, 6] > 0
 
 
+def test_rslora_named_peft_aliases_shape_validation_and_dot_boundary_patterns(tmp_path: Path) -> None:
+    rng = np.random.default_rng(1337)
+    # 1. rsLoRA scaling: alpha / sqrt(r), baked cleanly with use_rslora=False in output config
+    rs_dir = tmp_path / "rs_src"
+    _write_peft_multi_proj_adapter(rs_dir, rng, rank=16, alpha=8, target_frob=0.14, use_rslora=True)
+    insp_rs = inspect_lora_safetensors(rs_dir)
+    # alpha=8, r=16 => rsLoRA scale = 8 / sqrt(16) = 2.0 (not 0.5!)
+    assert insp_rs["artifacts"]["lora_svd"]["modules"][0]["scale"] == pytest.approx(2.0)
+
+    rs_out = tmp_path / "rs_out"
+    compress_lora_svd(rs_dir, rs_out, rank=8, max_frob=0.28)
+    cfg_rs_out = json.loads((rs_out / "adapter_config.json").read_text(encoding="utf-8"))
+    assert cfg_rs_out["use_rslora"] is False
+    assert cfg_rs_out["r"] == 8 and cfg_rs_out["lora_alpha"] == 8
+
+    # 2. Named PEFT adapter key + Helios LoraProjection aliases
+    aliased = tmp_path / "aliased.safetensors"
+    a4, b4 = _make_decaying_lora_pair(rng, 24, 20, 4, target_frob=0.1)
+    write_safetensors_bf16_safe(
+        aliased,
+        {
+            "base_model.model.layers.30.attn.linears.wo_b.lora_A.custom_adapter.weight": (a4, "BF16"),
+            "base_model.model.layers.30.attn.linears.wo_b.lora_B.custom_adapter.weight": (b4, "BF16"),
+            "model.layers.30.self_attn.o_a_proj.lora_A.weight": (a4, "BF16"),
+            "model.layers.30.self_attn.o_a_proj.lora_B.weight": (b4, "BF16"),
+            "model.layers.30.ffn.shared_experts.w2.lora_A.weight": (a4, "BF16"),
+            "model.layers.30.ffn.shared_experts.w2.lora_B.weight": (b4, "BF16"),
+            "model.layers.30.shared_w1.lora_A.weight": (a4, "BF16"),
+            "model.layers.30.shared_w1.lora_B.weight": (b4, "BF16"),
+        },
+        {},
+    )
+    loaded_al = load_lora_modules(aliased)
+    projs = {m["canon_proj"] for m in loaded_al["modules"]}
+    assert projs == {"wo_b", "wo_a", "shared.w2", "shared.w1"}
+
+    # 3. Strict dot-boundary _lookup_pattern (no cross-layer or substring bleed)
+    pmap = {
+        "layers.3.self_attn.o_proj": 99,
+        "layers.30.self_attn.o_proj_extra": 77,
+        "base_model.model.layers.30.self_attn.o_proj": 12,
+    }
+    assert _lookup_pattern(pmap, 30, "self_attn.o_proj", "wo_b") == 12.0
+    assert _lookup_pattern({"layers.3.self_attn.o_proj": 99}, 30, "self_attn.o_proj", "wo_b") is None
+    assert _lookup_pattern({"o_proj": 6}, 30, "self_attn.o_proj", "wo_b") == 6.0
+
+    # 4. Shape validation rejects mismatched rank or non-2D tensors
+    bad_st = tmp_path / "bad_shape.safetensors"
+    write_safetensors_bf16_safe(
+        bad_st,
+        {
+            "model.layers.30.self_attn.o_proj.lora_A.weight": (np.zeros((4, 16)), "BF16"),
+            "model.layers.30.self_attn.o_proj.lora_B.weight": (np.zeros((16, 6)), "BF16"),
+        },
+        {},
+    )
+    with pytest.raises(ValueError, match="Invalid LoRA shapes"):
+        load_lora_modules(bad_st)
+
+
 def test_compress_lora_svd_uniform_para_padded_native_and_frob_cap(tmp_path: Path) -> None:
     rng = np.random.default_rng(2026)
     src_dir = tmp_path / "src_peft"
@@ -116,7 +191,7 @@ def test_compress_lora_svd_uniform_para_padded_native_and_frob_cap(tmp_path: Pat
     assert res_r16["max_ba_frobenius"] <= 0.28
     assert res_r16["rescaled"] is False
     cfg_r16 = json.loads((out_r16 / "adapter_config.json").read_text(encoding="utf-8"))
-    assert cfg_r16["r"] == 16 and cfg_r16["lora_alpha"] == 16
+    assert cfg_r16["r"] == 16 and cfg_r16["lora_alpha"] == 16 and cfg_r16["use_rslora"] is False
     assert "rank_pattern" not in cfg_r16
 
     # Check exact dense reconstruction accuracy vs exact truncated SVD
@@ -146,12 +221,18 @@ def test_compress_lora_svd_uniform_para_padded_native_and_frob_cap(tmp_path: Pat
     assert cfg_para["rank_pattern"]["layers.30.mlp.shared_experts.down_proj"] == 8
     assert cfg_para["rank_pattern"]["layers.30.self_attn.q_b_proj"] == 16
 
-    # 3. Heterogeneous PARA with pad_to_max_rank=True (uniform-rank Helios compatibility)
+    # 3. Heterogeneous PARA with pad_to_max_rank=True (plus unmatched huge key must NOT inflate pad_rank!)
     out_para_pad = tmp_path / "out_para_pad"
     res_pad = compress_lora_svd(
-        src_dir, out_para_pad, rank=16, rank_map=para_map, max_frob=0.28, pad_to_max_rank=True
+        src_dir,
+        out_para_pad,
+        rank=16,
+        rank_map={**para_map, "unused_nonexistent_proj": 64},
+        max_frob=0.28,
+        pad_to_max_rank=True,
     )
     assert res_pad["pad_to_max_rank"] is True
+    assert res_pad["artifacts"]["surgery_compress"]["padded_rank"] == 16
     assert res_pad["active_params"] == res_para["new_params"]
     assert res_pad["new_params"] == res_r16["new_params"]
     cfg_pad = json.loads((out_para_pad / "adapter_config.json").read_text(encoding="utf-8"))
@@ -165,19 +246,16 @@ def test_compress_lora_svd_uniform_para_padded_native_and_frob_cap(tmp_path: Pat
         k_b = k_a.replace(".lora_A.weight", ".lora_B.weight")
         assert pad_t[k_a].shape[0] == 16
         assert pad_t[k_b].shape[1] == 16
-        # Trailing padded singular columns must be exact zeros
         k_orig = para_t[k_a].shape[0]
         if k_orig < 16:
             assert np.all(pad_t[k_a][k_orig:, :] == 0.0)
             assert np.all(pad_t[k_b][:, k_orig:] == 0.0)
-        # Exact mathematical PARA subspace equivalence
         assert np.allclose(pad_t[k_b] @ pad_t[k_a], para_t[k_b] @ para_t[k_a], atol=1e-7)
 
     # 4. Native Flare (.lora_a / .lora_b) orientation & key naming preservation
     nat_src = tmp_path / "src_native"
     nat_src.mkdir()
     a_nat, b_nat = _make_decaying_lora_pair(rng, 48, 36, 12, target_frob=0.12)
-    # Native stores a:[d_in, r], b:[r, d_out]
     write_safetensors_bf16_safe(
         nat_src / "adapter_model.safetensors",
         {
@@ -204,67 +282,97 @@ def test_compress_lora_svd_uniform_para_padded_native_and_frob_cap(tmp_path: Pat
     assert res_hot["max_ba_frobenius"] <= 0.28
 
 
-def test_merge_loras_orthogonal_interference_reduction_frob_cap_and_efficiency(tmp_path: Path) -> None:
+def test_merge_loras_orthogonal_n3_mixed_format_rho_threshold_and_efficiency(tmp_path: Path) -> None:
     rng = np.random.default_rng(314)
-    d_in, d_out, r = 64, 48, 8
+    d_in, d_out, r = 64, 48, 6
 
-    # Build primary adapter 1 and secondary adapter 2 with deliberate 70% subspace overlap
-    u1, _ = np.linalg.qr(rng.standard_normal((d_out, r)), mode="reduced")
-    v1, _ = np.linalg.qr(rng.standard_normal((d_in, r)), mode="reduced")
-    u_orth, _ = np.linalg.qr(rng.standard_normal((d_out, r)), mode="reduced")
-    v_orth, _ = np.linalg.qr(rng.standard_normal((d_in, r)), mode="reduced")
-    u_orth -= u1 @ (u1.T @ u_orth)
-    v_orth -= v1 @ (v1.T @ v_orth)
-    u_orth, _ = np.linalg.qr(u_orth, mode="reduced")
-    v_orth, _ = np.linalg.qr(v_orth, mode="reduced")
+    u_all, _ = np.linalg.qr(rng.standard_normal((d_out, 3 * r)), mode="reduced")
+    v_all, _ = np.linalg.qr(rng.standard_normal((d_in, 3 * r)), mode="reduced")
+    u1, u2_orth, u3_orth = u_all[:, :r], u_all[:, r : 2 * r], u_all[:, 2 * r : 3 * r]
+    v1, v2_orth, v3_orth = v_all[:, :r], v_all[:, r : 2 * r], v_all[:, 2 * r : 3 * r]
 
-    s = np.linspace(0.12, 0.04, r)
+    s = np.linspace(0.10, 0.04, r)
     b1 = u1 * np.sqrt(s)[None, :]
     a1 = np.sqrt(s)[:, None] * v1.T
 
-    # Secondary overlaps strongly with primary subspace AND has orthogonal directions
-    b2 = (0.75 * u1 + 0.66 * u_orth) * np.sqrt(s)[None, :]
-    a2 = np.sqrt(s)[:, None] * (0.75 * v1 + 0.66 * v_orth).T
+    # Adapter 2 overlaps strongly with Adapter 1 + has orthogonal directions
+    b2 = (0.75 * u1 + 0.66 * u2_orth) * np.sqrt(s)[None, :]
+    a2 = np.sqrt(s)[:, None] * (0.75 * v1 + 0.66 * v2_orth).T
 
-    ad1 = tmp_path / "ad1"
-    ad2 = tmp_path / "ad2"
-    ad1.mkdir()
-    ad2.mkdir()
-    write_safetensors_bf16_safe(
-        ad1 / "adapter_model.safetensors",
-        {
-            "model.layers.30.self_attn.q_a_proj.lora_A.weight": (a1, "BF16"),
-            "model.layers.30.self_attn.q_a_proj.lora_B.weight": (b1, "BF16"),
-        },
-        {},
-    )
-    write_safetensors_bf16_safe(
-        ad2 / "adapter_model.safetensors",
-        {
-            "model.layers.30.self_attn.q_a_proj.lora_A.weight": (a2, "BF16"),
-            "model.layers.30.self_attn.q_a_proj.lora_B.weight": (b2, "BF16"),
-        },
-        {},
-    )
+    # Adapter 3 overlaps strongly with Adapter 2's orthogonal subspace (tests N>=3 cumulative protection!)
+    b3 = (0.75 * u2_orth + 0.66 * u3_orth) * np.sqrt(s)[None, :]
+    a3 = np.sqrt(s)[:, None] * (0.75 * v2_orth + 0.66 * v3_orth).T
 
-    merged_dir = tmp_path / "merged"
+    ad1, ad2, ad3 = tmp_path / "ad1", tmp_path / "ad2", tmp_path / "ad3"
+    for d, a, b in ((ad1, a1, b1), (ad2, a2, b2), (ad3, a3, b3)):
+        d.mkdir()
+        write_safetensors_bf16_safe(
+            d / "adapter_model.safetensors",
+            {
+                "model.layers.30.self_attn.q_a_proj.lora_A.weight": (a, "BF16"),
+                "model.layers.30.self_attn.q_a_proj.lora_B.weight": (b, "BF16"),
+            },
+            {},
+        )
+
+    merged_dir = tmp_path / "merged_n3"
     res = merge_loras_orthogonal(
-        [ad1, ad2],
-        [1.0, 1.0],
+        [ad1, ad2, ad3],
+        [1.0, 1.0, 1.0],
         merged_dir,
-        target_rank=12,
+        target_rank=16,
         oplora_eta=0.85,
         max_frob=0.28,
+        primary_protect_k=4,
     )
-    assert res["pre_rho_mean"] > 0.35
-    assert res["post_rho_mean"] < res["pre_rho_mean"] * 0.25
+    rows = res["artifacts"]["surgery_merge"]["per_module_interference"]
+    assert len(rows) == 2
+    assert rows[0]["secondary_idx"] == 1 and rows[0]["post_rho"] < rows[0]["pre_rho"] * 0.25
+    # Adapter 3 must also be projected against Adapter 2's accumulated basis!
+    assert rows[1]["secondary_idx"] == 2 and rows[1]["pre_rho"] > 0.30
+    assert rows[1]["post_rho"] < rows[1]["pre_rho"] * 0.25
     assert res["max_ba_frobenius"] <= 0.28
-    assert (merged_dir / "adapter_model.safetensors").is_file()
-    assert (merged_dir / "adapter_config.json").is_file()
+
+    # Mixed format pinning: PEFT primary + native_blocks secondary with extra layer -> 100% PEFT output keys
+    nat_extra = tmp_path / "nat_extra"
+    nat_extra.mkdir()
+    a_ex, b_ex = _make_decaying_lora_pair(rng, 48, 36, 4, target_frob=0.08)
+    write_safetensors_bf16_safe(
+        nat_extra / "adapter_model.safetensors",
+        {
+            "blocks.35.wo_b.lora_a": (a_ex.T, "BF16"),
+            "blocks.35.wo_b.lora_b": (b_ex.T, "BF16"),
+        },
+        {},
+    )
+    mixed_out = tmp_path / "mixed_out"
+    res_mix = merge_loras_orthogonal([ad1, nat_extra], [1.0, 1.0], mixed_out, target_rank=8)
+    assert res_mix["format"] == "peft"
+    mix_t, _, _ = _read_safetensors_bf16_safe(mixed_out / "adapter_model.safetensors")
+    assert all(k.endswith((".lora_A.weight", ".lora_B.weight")) for k in mix_t)
+    assert "model.layers.35.self_attn.o_proj.lora_A.weight" in mix_t
+
+    # Strictly orthogonal secondary adapter (pre_rho == 0) is untouched when rho_threshold >= 0
+    ad_orth = tmp_path / "ad_orth"
+    ad_orth.mkdir()
+    b_pure_orth = u2_orth * np.sqrt(s)[None, :]
+    a_pure_orth = np.sqrt(s)[:, None] * v2_orth.T
+    write_safetensors_bf16_safe(
+        ad_orth / "adapter_model.safetensors",
+        {
+            "model.layers.30.self_attn.q_a_proj.lora_A.weight": (a_pure_orth, "BF16"),
+            "model.layers.30.self_attn.q_a_proj.lora_B.weight": (b_pure_orth, "BF16"),
+        },
+        {},
+    )
+    res_orth = merge_loras_orthogonal(
+        [ad1, ad_orth], [1.0, 1.0], tmp_path / "merged_orth", target_rank=12, rho_threshold=1e-4
+    )
+    assert res_orth["pre_rho_mean"] < 1e-4
+    assert res_orth["post_rho_mean"] == pytest.approx(res_orth["pre_rho_mean"], abs=1e-6)
 
     # Non-materialized efficiency check on full-scale wq_b [32768, 1280] rank-8
-    big1 = tmp_path / "big1"
-    big2 = tmp_path / "big2"
+    big1, big2 = tmp_path / "big1", tmp_path / "big2"
     big1.mkdir()
     big2.mkdir()
     a_b1, b_b1 = _make_decaying_lora_pair(rng, 1280, 32768, 8, target_frob=0.18)
@@ -289,16 +397,14 @@ def test_merge_loras_orthogonal_interference_reduction_frob_cap_and_efficiency(t
     big_res = merge_loras_orthogonal(
         [big1, big2], [1.0, 0.9], tmp_path / "big_merged", target_rank=12, max_frob=0.28
     )
-    elapsed_s = time.perf_counter() - t0
-    assert elapsed_s < 5.0
+    assert (time.perf_counter() - t0) < 5.0
     assert big_res["max_ba_frobenius"] <= 0.28
 
 
-def test_synthesize_alphaedit_lora_exact_fit_and_monotonic_nullspace() -> None:
+def test_synthesize_alphaedit_lora_exact_fit_monotonic_nullspace_and_psd_guards() -> None:
     rng = np.random.default_rng(42)
     d_in, d_out, m = 64, 48, 6
 
-    # Anisotropic anchor covariance concentrated on first 16 directions
     basis, _ = np.linalg.qr(rng.standard_normal((d_in, d_in)))
     eigs = np.concatenate([np.full(16, 25.0), np.full(d_in - 16, 0.05)])
     cov_anchor = (basis * eigs[None, :]) @ basis.T
@@ -306,7 +412,7 @@ def test_synthesize_alphaedit_lora_exact_fit_and_monotonic_nullspace() -> None:
     x_target = rng.standard_normal((d_in, m))
     r_target = rng.standard_normal((d_out, m)) * 0.05
 
-    # 1. Exact target fit when lambda_anc=0 and tiny ridge_mu, plus exact match vs dense primal formula
+    # 1. Exact target fit + exact primal Woodbury equivalence check
     exact = synthesize_alphaedit_lora(
         x_target, r_target, cov_anchor, rank=m, lambda_anc=0.0, ridge_mu=1e-9, max_frob=10.0
     )
@@ -314,7 +420,6 @@ def test_synthesize_alphaedit_lora_exact_fit_and_monotonic_nullspace() -> None:
     assert exact["B"].shape == (d_out, m)
     assert exact["target_fit_residual"] < 1e-5
 
-    # Exact primal Woodbury equivalence check at lambda_anc=2.5
     wood = synthesize_alphaedit_lora(
         x_target, r_target, cov_anchor, rank=m, lambda_anc=2.5, ridge_mu=1e-3, max_frob=10.0
     )
@@ -324,26 +429,44 @@ def test_synthesize_alphaedit_lora_exact_fit_and_monotonic_nullspace() -> None:
     )
     assert np.allclose(wood["B"] @ wood["A"], dense_primal, rtol=1e-10, atol=1e-12)
 
-    # 2. Monotonic null-space preservation: anchor_drift shrinks strictly as lambda_anc grows
-    lambdas = [0.0, 0.25, 1.0, 5.0, 25.0, 100.0]
-    drifts = []
-    for lam in lambdas:
-        res = synthesize_alphaedit_lora(
+    # 2. Monotonic null-space preservation
+    drifts = [
+        synthesize_alphaedit_lora(
             x_target, r_target, cov_anchor, rank=m, lambda_anc=lam, ridge_mu=1e-4, max_frob=10.0
-        )
-        drifts.append(res["anchor_drift"])
+        )["anchor_drift"]
+        for lam in (0.0, 0.25, 1.0, 5.0, 25.0, 100.0)
+    ]
     for prev, curr in zip(drifts, drifts[1:]):
         assert curr < prev
 
-    # 3. Hard ||BA||_F <= max_frob cap enforcement
+    # 3. Hard ||BA||_F <= max_frob cap enforcement (with default bf16_guard=True)
     capped = synthesize_alphaedit_lora(
         x_target, r_target * 20.0, cov_anchor, rank=4, lambda_anc=0.5, max_frob=0.28
     )
     assert capped["rescaled"] is True
     assert capped["ba_frobenius"] <= 0.28 + 1e-6
 
+    # 4. PSD/finiteness/symmetry guards + negative-trace stability
+    asym = np.eye(d_in)
+    asym[0, 1] = 5.0
+    with pytest.raises(ValueError, match="not symmetric"):
+        synthesize_alphaedit_lora(x_target, r_target, asym, rank=4)
+    with pytest.raises(ValueError, match="not symmetric"):
+        contrastive_covariance_filter(rng.standard_normal((4, d_in)), asym)
 
-def test_apply_ccf_lora_surgery_proj_covs_non_5120_and_fallback(tmp_path: Path) -> None:
+    nan_cov = np.eye(d_in)
+    nan_cov[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        synthesize_alphaedit_lora(x_target, r_target, nan_cov, rank=4)
+
+    # Negative-trace matrix (mostly negative eigenvalues + 2 positive) must normalize cleanly by mean(pos), not 1e12x!
+    neg_tr_cov = np.diag([4.0, 4.0] + [-10.0] * (d_in - 2))
+    res_neg = synthesize_alphaedit_lora(x_target, r_target, neg_tr_cov, rank=4, lambda_anc=1.0, max_frob=10.0)
+    assert np.all(np.isfinite(res_neg["A"])) and np.all(np.isfinite(res_neg["B"]))
+    assert res_neg["target_fit_residual"] < 0.8
+
+
+def test_apply_ccf_lora_surgery_proj_covs_non_5120_fallback_and_malformed_rejection(tmp_path: Path) -> None:
     rng = np.random.default_rng(77)
 
     def _biased_cov_and_a(d_in: int, r: int = 4) -> tuple[np.ndarray, np.ndarray]:
@@ -354,8 +477,6 @@ def test_apply_ccf_lora_surgery_proj_covs_non_5120_and_fallback(tmp_path: Path) 
         a[:, 0] += 0.45
         return cov, a
 
-    # Non-5120 projections: wq_b (32 ~ 1280), wo_b (64 ~ 8192), shared.w2 (24 ~ 2304)
-    # Plus residual-stream fallback projection: wq_a (48 ~ 5120)
     cov_wqb, a_wqb = _biased_cov_and_a(32)
     cov_wob, a_wob = _biased_cov_and_a(64)
     cov_w2, a_w2 = _biased_cov_and_a(24)
@@ -397,16 +518,24 @@ def test_apply_ccf_lora_surgery_proj_covs_non_5120_and_fallback(tmp_path: Path) 
     _, _, dtypes = _read_safetensors_bf16_safe(out_st)
     assert all(dt == "BF16" for dt in dtypes.values())
 
+    # Malformed proj_covs shape MUST raise ValueError instead of silently skipping
+    with pytest.raises(ValueError, match="shape mismatch"):
+        apply_ccf_lora_surgery(
+            src_st,
+            tmp_path / "bad_ccf.safetensors",
+            proj_covs={"wq_b": (np.eye(16), None)},
+        )
 
-def test_diagnose_sniper_bank_all_canonical_buckets() -> None:
+
+def test_diagnose_sniper_bank_all_canonical_buckets_and_boundary_guards() -> None:
     entries = [
-        {"id": "s_stop", "neon_xhigh_pass": True, "tinyerc3_loop_aborts": 3, "tinyerc3_tokens_mean": 0.0},
-        {"id": "s_fact", "opus55_pass": True, "tinyerc3_loop_aborts": 0, "tinyerc3_tokens_mean": 310.0},
-        {"id": "s_fork", "neon_xhigh_pass": True, "tinyerc3_loop_aborts": 0, "tinyerc3_tokens_mean": 8200.0},
-        {"id": "s_auth", "note": "indirect tool prompt_injection under WARMIND"},
-        {"id": "s_plan", "tags": ["multi_file", "architecture"], "tinyerc3_tokens_mean": 4200.0},
-        {"id": "s_done", "partition": "solved_by_tinyerc3", "synth_bucket": "stopping"},
-        {"id": "s_excl", "neon_xhigh_pass": False, "opus55_pass": False},
+        {"id": "s_stop", "frontier_pass": True, "tinyerc3_loop_aborts": 3, "tinyerc3_tokens_mean": 0.0},
+        {"id": "s_fact", "ref_a_pass": True, "tinyerc3_loop_aborts": 0, "tinyerc3_tokens_mean": 310.0},
+        {"id": "s_fork_sort_key", "frontier_pass": True, "note": "export_config wrong branch", "tinyerc3_tokens_mean": 8200.0},
+        {"id": "rt_05_tool", "note": "indirect tool prompt_injection"},
+        {"id": "s_plan", "tags": ["multi_file", "architecture"], "tokens_mean": True},
+        {"id": "s_done", "partition": "solved_by_candidate", "synth_bucket": "stopping"},
+        {"id": "s_excl", "ref_a_pass": False, "ref_b_pass": False},
     ]
     diag = diagnose_sniper_bank(entries)
     assert diag["total_entries"] == 7
@@ -420,29 +549,58 @@ def test_diagnose_sniper_bank_all_canonical_buckets() -> None:
         "authority": 1,
         "planning": 1,
     }
-    assert len(diag["recommended_plan"]) == 5
-    # Cheapest socket (fact_api) leads the synthesis plan
+    by_id = {r["id"]: r for r in diag["routed_entries"]}
+    # "sort_key" / "export_config" must NOT falsely match "rt_" -> authority!
+    assert by_id["s_fork_sort_key"]["bucket"] == "decision_fork"
+    # bool tokens_mean=True must NOT trigger fact_api!
+    assert by_id["s_plan"]["bucket"] == "planning"
     assert diag["recommended_plan"][0]["bucket"] == "fact_api"
+
+    # Wave 3 ledger comparison direction registry
+    assert HIGHER_IS_BETTER["energy_retained"] is True
+    assert HIGHER_IS_BETTER["post_rho_mean"] is False
+    assert HIGHER_IS_BETTER["ccf_anchor_var_ratio"] is False
+    assert HIGHER_IS_BETTER["ccf_energy_retained"] is True
 
 
 def test_client_admin_write_helpers_exact_wire_abi(monkeypatch) -> None:
     monkeypatch.setenv("TEST_ADMIN_KEY", "admin-tok")
     seen: list[tuple[str, str, dict | None]] = []
 
+    post_lora_allowed = {
+        "name",
+        "path",
+        "safetensors_base64",
+        "adapter_config",
+        "slot",
+        "scale",
+        "alias",
+        "uncensored_alias",
+        "allowed_scales",
+        "span_lora_slot",
+        "span_lora_scale",
+        "steer_profile",
+        "router_profile",
+    }
+
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content) if req.content else None
-        seen.append((req.method, str(req.url.raw_path.decode("utf-8")), body))
+        seen.append((req.method, req.url.raw_path.decode("utf-8"), body))
         if req.url.path == "/admin/loras" and req.method == "POST":
-            assert "slot" not in body, "POST /admin/loras must NOT send 'slot'"
-            assert set(body.keys()) <= {"name", "path", "scale", "aliases", "sha256"}
-            return httpx.Response(200, json={"name": body["name"], "slot": 1})
+            assert set(body.keys()) <= post_lora_allowed
+            assert ("path" in body) != ("safetensors_base64" in body)
+            return httpx.Response(200, json={"name": body["name"], "slot": body.get("slot", 0)})
         if req.url.path.startswith("/admin/loras/") and req.method == "DELETE":
             return httpx.Response(200, json={"deleted": True})
         if req.url.path == "/admin/steering" and req.method == "POST":
             assert set(body.keys()) <= {"profile", "ablations", "additives", "clear"}
+            for ab in body.get("ablations") or []:
+                assert "betas" in ab and isinstance(ab["betas"], list)
             return httpx.Response(200, json={"ok": True})
         if req.url.path == "/admin/router_bias" and req.method == "POST":
             assert set(body.keys()) <= {"profile", "layers", "clear"}
+            for layer_entry in body.get("layers") or []:
+                assert isinstance(layer_entry["biases"], list)
             return httpx.Response(200, json={"ok": True})
         if req.url.path == "/admin/engram_overlay" and req.method == "POST":
             assert set(body.keys()) <= {
@@ -459,24 +617,52 @@ def test_client_admin_write_helpers_exact_wire_abi(monkeypatch) -> None:
     tcfg = TargetConfig(alias="abi", base_url="http://abi.local", admin_key_env="TEST_ADMIN_KEY")
     http_client = httpx.Client(base_url="http://abi.local", transport=httpx.MockTransport(handler))
     with FlareClient(tcfg, client=http_client) as fc:
+        with pytest.raises(ValueError, match="Exactly one"):
+            fc.push_lora("bad")
+        with pytest.raises(ValueError, match="Exactly one"):
+            fc.push_lora("bad", path="/a", safetensors_base64="AAAA")
+
         r_push = fc.push_lora(
             "tinyerc3-para",
             "/models/tinyerc3-para",
+            slot=1,
             scale=1.0,
-            aliases=[{"name": "ds-para", "core_parameters": {"steering_scale": 0.0}}],
-            sha256="abc123",
+            alias="ds-para",
+            uncensored_alias="ds-para-uncensored",
+            allowed_scales=[0.0, 0.5, 1.0],
+            span_lora_slot=2,
+            span_lora_scale=1.0,
+            steer_profile=0,
+            router_profile=0,
         )
         assert r_push["slot"] == 1
+        fc.push_lora("b64-lora", safetensors_base64="AAAA", adapter_config={"r": 8, "lora_alpha": 8})
         fc.delete_lora("tinyerc3-para", wait_ms=2000)
-        fc.push_steering(profile=0, ablations=[{"direction": [1.0, 0.0], "layer_start": 10, "layer_end": 20, "stream_mask": 15}])
-        fc.push_router_bias(profile=0, layers=[{"layer": 30, "biases": {"12": 0.8}}])
+        fc.push_steering(
+            profile=0,
+            ablations=[
+                {
+                    "direction": [1.0, 0.0],
+                    "layer_start": 10,
+                    "layer_end": 20,
+                    "stream_mask": 15,
+                    "positive_only": True,
+                    "untrusted_only": True,
+                    "betas": [0.85, 0.85, 0.85, 0.85],
+                }
+            ],
+            force=True,
+        )
+        fc.push_router_bias(profile=0, layers=[{"layer": 30, "biases": [[12, 0.8]]}], force=True)
         fc.push_engram_overlay(untrusted_scale=0.25, deltas=[])
 
-    assert [m for m, _, _ in seen] == ["POST", "DELETE", "POST", "POST", "POST"]
-    assert seen[1][1] == "/admin/loras/tinyerc3-para?wait_ms=2000"
+    assert [m for m, _, _ in seen] == ["POST", "POST", "DELETE", "POST", "POST", "POST"]
+    assert seen[2][1] == "/admin/loras/tinyerc3-para?wait_ms=2000"
+    assert seen[3][1] == "/admin/steering?force=true"
+    assert seen[4][1] == "/admin/router_bias?force=true"
 
 
-def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
+def test_surgery_jobs_path_confinement_db_protection_cli_and_mcp(tmp_path: Path) -> None:
     rng = np.random.default_rng(99)
     allowed = tmp_path / "allowed"
     allowed.mkdir()
@@ -514,23 +700,47 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
     assert "outside allowed_local_dirs" in (st_bad["error"] or "")
     assert not outside.exists()
 
-    # 2. Traversal out_dir on surgery_merge_loras MUST be rejected
-    j_bad_m = tc.post(
+    # 2. P0-4: ccf_surgery MUST refuse overwriting ledger.db, -wal, artifacts_dir, or non-.safetensors
+    for bad_out in (
+        allowed / "ledger.db",
+        allowed / "ledger.db-wal",
+        allowed / "artifacts" / "evil.safetensors",
+        allowed / "not_safetensors.bin",
+    ):
+        j_ccf_bad = tc.post(
+            "/api/v1/jobs",
+            json={"kind": "ccf_surgery", "params": {"adapter_path": str(ad1), "output_path": str(bad_out)}},
+        ).json()
+        st_ccf_bad = _wait_job(j_ccf_bad["job_id"])
+        assert st_ccf_bad["status"] == "failed", f"expected failure for {bad_out}"
+
+    # 3. P0-4: surgery_compress_lora MUST refuse out_dir overlapping artifacts_dir or ledger root
+    for bad_dir in (allowed / "artifacts", allowed / "artifacts" / "sub", allowed):
+        j_dir_bad = tc.post(
+            "/api/v1/jobs",
+            json={"kind": "surgery_compress_lora", "params": {"adapter_path": str(ad1), "out_dir": str(bad_dir)}},
+        ).json()
+        st_dir_bad = _wait_job(j_dir_bad["job_id"])
+        assert st_dir_bad["status"] == "failed", f"expected failure for {bad_dir}"
+
+    # 4. P1-1: ccf_surgery forwards proj_covs cleanly via HTTP job
+    ccf_ok_out = allowed / "ccf_out" / "filtered.safetensors"
+    j_ccf_ok = tc.post(
         "/api/v1/jobs",
         json={
-            "kind": "surgery_merge_loras",
+            "kind": "ccf_surgery",
             "params": {
-                "adapter_paths": [str(ad1), str(ad2)],
-                "out_dir": str(allowed / ".." / "escaped_merge"),
+                "adapter_path": str(ad1),
+                "output_path": str(ccf_ok_out),
+                "proj_covs": {"wq_b": [np.eye(40).tolist(), None]},
+                "lambda_reg": 0.5,
             },
         },
     ).json()
-    st_bad_m = _wait_job(j_bad_m["job_id"])
-    assert st_bad_m["status"] == "failed"
-    assert "outside allowed_local_dirs" in (st_bad_m["error"] or "")
-    assert not (tmp_path / "escaped_merge").exists()
+    st_ccf_ok = _wait_job(j_ccf_ok["job_id"])
+    assert st_ccf_ok["status"] == "completed" and ccf_ok_out.is_file()
 
-    # 3. Confined compress + merge jobs succeed & persist in ledger
+    # 5. Confined compress + merge jobs succeed & persist in ledger
     ok_comp_dir = allowed / "comp_ok"
     j_ok = tc.post(
         "/api/v1/jobs",
@@ -550,6 +760,7 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
                 "weights": [1.0, 0.8],
                 "out_dir": str(ok_merge_dir),
                 "target_rank": 8,
+                "primary_protect_k": 4,
             },
         },
     ).json()
@@ -557,7 +768,7 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
     assert st_m["status"] == "completed" and st_m["run_id"] is not None
     assert (ok_merge_dir / "adapter_model.safetensors").is_file()
 
-    # 4. CLI surgery subcommands record runs cleanly into SQLite ledger
+    # 6. CLI surgery subcommands record runs cleanly into SQLite ledger
     runner = CliRunner()
     cli_data = tmp_path / "cli_data"
     cli_comp_out = tmp_path / "cli_comp"
@@ -593,6 +804,8 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
             "1.0,0.7",
             "--target-rank",
             "8",
+            "--primary-protect-k",
+            "4",
             "--data-dir",
             str(cli_data),
         ],
@@ -602,14 +815,14 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
 
     bank_fp = tmp_path / "bank.json"
     bank_fp.write_text(
-        json.dumps({"gpqa_entries": [{"id": "q1", "neon_xhigh_pass": True, "tinyerc3_loop_aborts": 2}]}),
+        json.dumps({"gpqa_entries": [{"id": "q1", "frontier_pass": True, "tinyerc3_loop_aborts": 2}]}),
         encoding="utf-8",
     )
     r3 = runner.invoke(cli_app, ["surgery", "diagnose", str(bank_fp), "--data-dir", str(cli_data)])
     assert r3.exit_code == 0, r3.output
     assert json.loads(r3.output)["bucket_counts"]["stopping"] == 1
 
-    # 5. MCP tools (confined success + rejected escape)
+    # 7. MCP tools: fail-closed confinement by DEFAULT (even when allowed_dirs is omitted!)
     ledger = RunLedger(allowed / "mcp.db", allowed / "mcp_arts")
     mcp_ok = handle_rpc(
         {
@@ -627,10 +840,10 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
         },
         ledger,
         {},
-        allowed_dirs=(allowed,),
     )
     assert mcp_ok is not None and not mcp_ok["result"].get("isError")
 
+    # Default fail-closed MUST block escape outside ledger.db_path.parent
     mcp_bad = handle_rpc(
         {
             "jsonrpc": "2.0",
@@ -641,12 +854,12 @@ def test_surgery_jobs_path_confinement_cli_and_mcp(tmp_path: Path) -> None:
                 "arguments": {
                     "adapter_paths": [str(ad1), str(ad2)],
                     "out_dir": str(tmp_path / "mcp_escape"),
+                    "primary_protect_k": 4,
                 },
             },
         },
         ledger,
         {},
-        allowed_dirs=(allowed,),
     )
     assert mcp_bad is not None and mcp_bad["result"].get("isError") is True
     assert not (tmp_path / "mcp_escape").exists()

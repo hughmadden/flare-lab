@@ -244,6 +244,11 @@ def apply_ccf_lora_surgery(
                 full_key=key,
             )
             if proj_entry is not None:
+                if not isinstance(proj_entry, (tuple, list)) or len(proj_entry) != 2:
+                    raise ValueError(
+                        f"Malformed proj_covs entry for L{layer}.{canon_proj}: "
+                        "expected (anchor_cov, target_cov_or_none) 2-tuple"
+                    )
                 sa_cand_raw, st_cand_raw = proj_entry
                 sa_cand = np.asarray(sa_cand_raw, dtype=np.float64)
                 st_cand = (
@@ -251,10 +256,18 @@ def apply_ccf_lora_surgery(
                     if st_cand_raw is not None
                     else None
                 )
-                if sa_cand.ndim == 2 and sa_cand.shape == (d_in, d_in):
-                    if st_cand is None or (st_cand.ndim == 2 and st_cand.shape == (d_in, d_in)):
-                        sa = sa_cand
-                        st = st_cand
+                if sa_cand.ndim != 2 or sa_cand.shape != (d_in, d_in):
+                    raise ValueError(
+                        f"proj_covs anchor_cov shape mismatch for L{layer}.{canon_proj}: "
+                        f"got {sa_cand.shape}, expected ({d_in}, {d_in})"
+                    )
+                if st_cand is not None and (st_cand.ndim != 2 or st_cand.shape != (d_in, d_in)):
+                    raise ValueError(
+                        f"proj_covs target_cov shape mismatch for L{layer}.{canon_proj}: "
+                        f"got {st_cand.shape}, expected ({d_in}, {d_in})"
+                    )
+                sa = sa_cand
+                st = st_cand
 
             # 2. Fallback to layer-level residual covariance when d_in matches
             if sa is None and layer in anchor_by_layer:

@@ -387,6 +387,41 @@ def gram_schmidt_orthogonalize(
     }
 
 
+def normalize_psd_covariance(
+    cov: np.ndarray,
+    *,
+    name: str = "covariance",
+    rel_sym_tol: float = 1e-3,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate finiteness & symmetry of a PSD covariance matrix and return normalized spectral form.
+
+    Computes `eigh` on `0.5 * (S + S^T)`, clips negative numerical noise eigenvalues to `0`, and
+    normalizes positive eigenvalues by their mean (`mean(pos)`) rather than raw trace so matrices
+    with negative noise eigenvalues never blow up scale normalization.
+
+    Returns `(s_sym, pos_norm_eigvals, eigvecs, s_norm)`.
+    """
+    s = np.asarray(cov, dtype=np.float64)
+    if s.ndim != 2 or s.shape[0] != s.shape[1] or s.shape[0] == 0:
+        raise ValueError(f"{name} must be a non-empty square 2D matrix, got {s.shape}")
+    if not np.all(np.isfinite(s)):
+        raise ValueError(f"{name} contains NaN or Inf entries")
+    asym = float(np.linalg.norm(s - s.T, "fro"))
+    snorm = max(float(np.linalg.norm(s, "fro")), 1e-12)
+    if asym > rel_sym_tol * snorm:
+        raise ValueError(
+            f"{name} is not symmetric (relative asymmetry {asym / snorm:.4g} > {rel_sym_tol})"
+        )
+
+    s_sym = 0.5 * (s + s.T)
+    eigvals, eigvecs = np.linalg.eigh(s_sym)
+    pos = np.maximum(eigvals, 0.0)
+    mean_pos = float(np.mean(pos))
+    pos_norm = pos / max(mean_pos, 1e-12)
+    s_norm = (eigvecs * pos_norm[None, :]) @ eigvecs.T
+    return s_sym, pos_norm, eigvecs, s_norm
+
+
 def contrastive_covariance_filter(
     a_mat: np.ndarray,
     cov_anchor: np.ndarray,
@@ -405,25 +440,19 @@ def contrastive_covariance_filter(
     retaining energy in Target-specific directions (or directions orthogonal to Anchor).
     """
     a = np.asarray(a_mat, dtype=np.float64)
-    sa = np.asarray(cov_anchor, dtype=np.float64)
-    if a.ndim != 2 or sa.ndim != 2 or sa.shape[0] != sa.shape[1] or a.shape[1] != sa.shape[0]:
-        raise ValueError(f"Shape mismatch: A={a.shape}, cov_anchor={sa.shape}")
-    if lambda_reg < 0.0:
-        raise ValueError("lambda_reg must be >= 0")
+    if a.ndim != 2 or not np.all(np.isfinite(a)):
+        raise ValueError(f"a_mat must be a finite 2D matrix, got shape={a.shape}")
+    if lambda_reg < 0.0 or not math.isfinite(lambda_reg):
+        raise ValueError("lambda_reg must be finite and >= 0")
 
-    d = sa.shape[0]
-    # Symmetrize & trace-normalize anchor covariance so lambda_reg is scale-invariant
-    sa_sym = 0.5 * (sa + sa.T)
-    tr_a = float(np.trace(sa_sym))
-    sa_norm = sa_sym / max(tr_a / d, 1e-12)
+    _, pos_a_norm, eigvecs_a, sa_norm = normalize_psd_covariance(cov_anchor, name="cov_anchor")
+    if a.shape[1] != sa_norm.shape[0]:
+        raise ValueError(f"Shape mismatch: A={a.shape}, cov_anchor={sa_norm.shape}")
 
     if cov_target is not None:
-        st = np.asarray(cov_target, dtype=np.float64)
-        if st.shape != sa.shape:
-            raise ValueError(f"cov_target shape {st.shape} != cov_anchor shape {sa.shape}")
-        st_sym = 0.5 * (st + st.T)
-        tr_t = float(np.trace(st_sym))
-        st_norm = st_sym / max(tr_t / d, 1e-12)
+        _, _, _, st_norm = normalize_psd_covariance(cov_target, name="cov_target")
+        if st_norm.shape != sa_norm.shape:
+            raise ValueError(f"cov_target shape {st_norm.shape} != cov_anchor shape {sa_norm.shape}")
         # Penalize directions where anchor variance exceeds target variance
         excess = sa_norm - 0.5 * st_norm
         eigvals, eigvecs = np.linalg.eigh(excess)
@@ -431,10 +460,8 @@ def contrastive_covariance_filter(
         inv_diag = 1.0 / (1.0 + lambda_reg * pos_excess)
         filt = (eigvecs * inv_diag[None, :]) @ eigvecs.T
     else:
-        eigvals, eigvecs = np.linalg.eigh(sa_norm)
-        pos_vals = np.maximum(eigvals, 0.0)
-        inv_diag = 1.0 / (1.0 + lambda_reg * pos_vals)
-        filt = (eigvecs * inv_diag[None, :]) @ eigvecs.T
+        inv_diag = 1.0 / (1.0 + lambda_reg * pos_a_norm)
+        filt = (eigvecs_a * inv_diag[None, :]) @ eigvecs_a.T
 
     a_raw = a @ filt
     orig_norm = float(np.linalg.norm(a))

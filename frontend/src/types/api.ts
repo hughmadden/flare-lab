@@ -27,6 +27,8 @@ export type JobKind =
   | 'canary_tier0'
   | 'security_gate'
   | 'ccf_surgery'
+  | 'surgery_compress_lora'
+  | 'surgery_merge_loras'
   | 'ingest';
 
 export interface HealthResponse {
@@ -523,6 +525,87 @@ export interface HeadlineQuartetArtifact {
   quality_reasoning_summary: string;
 }
 
+export interface SurgeryCompressArtifact {
+  operation: 'compress_lora_svd' | string;
+  format: string;
+  orig_params: number;
+  new_params: number;
+  active_params: number;
+  param_ratio: number;
+  active_param_ratio: number;
+  energy_retained: number;
+  max_ba_frobenius: number;
+  global_erank_mean: number;
+  max_frob_limit: number;
+  rescaled: boolean;
+  rescaled_modules: string[];
+  pad_to_max_rank: boolean;
+  padded_rank: number | null;
+  effective_rank_by_projection: Record<string, number>;
+}
+
+export interface SurgeryInterferenceRow {
+  layer: number;
+  projection: string;
+  secondary_idx: number;
+  pre_rho: number;
+  post_rho: number;
+  post_rho_vs_orig: number;
+}
+
+export interface SurgeryMergeArtifact {
+  operation: 'merge_loras_orthogonal' | string;
+  format: string;
+  num_adapters: number;
+  weights: number[];
+  target_rank: number;
+  oplora_eta: number;
+  rho_threshold: number;
+  primary_protect_k: number | null;
+  max_frob_limit: number;
+  pre_rho_mean: number;
+  post_rho_mean: number;
+  post_rho_vs_orig_mean: number;
+  energy_retained: number;
+  max_ba_frobenius: number;
+  global_erank_mean: number;
+  rescaled: boolean;
+  rescaled_modules: string[];
+  per_module_interference: SurgeryInterferenceRow[];
+}
+
+export interface SniperDiagnosisPlanItem {
+  bucket: string;
+  active_count: number;
+  sniper_ids: string[];
+  tier: string;
+  tier_s0: string;
+  tier_s1: string;
+  target_socket: string;
+}
+
+export interface SniperDiagnosisEntry {
+  id: string;
+  status: string;
+  bucket: string;
+  reason: string;
+  tier: string;
+  tier_s0: string;
+  tier_s1: string;
+  target_socket: string;
+}
+
+export interface SniperDiagnosisArtifact {
+  total_entries: number;
+  active_sniper_count: number;
+  already_solved_count: number;
+  beyond_frontier_count: number;
+  bucket_counts: Record<string, number>;
+  all_bucket_counts: Record<string, number>;
+  recommended_plan: SniperDiagnosisPlanItem[];
+  routed_entries: SniperDiagnosisEntry[];
+}
+
 export interface RunArtifacts {
   kl_domains?: KlDomainsArtifact;
   kl_ecdf?: KlEcdfArtifact;
@@ -548,6 +631,9 @@ export interface RunArtifacts {
   release_offload?: ReleaseOffloadArtifact;
   security_checks?: SecurityCheckItem[];
   headline_quartet?: HeadlineQuartetArtifact;
+  surgery_compress?: SurgeryCompressArtifact;
+  surgery_merge?: SurgeryMergeArtifact;
+  sniper_diagnosis?: SniperDiagnosisArtifact;
 }
 
 export type ArtifactKey = keyof RunArtifacts;

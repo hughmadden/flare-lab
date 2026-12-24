@@ -476,6 +476,16 @@ def cmd_surgery_merge_loras(
     weights: Optional[str] = typer.Option(None, help="Comma-separated merge weights matching adapter_paths"),
     target_rank: int = typer.Option(32, help="Merged LoRA truncation rank"),
     oplora_eta: float = typer.Option(0.85, help="OPLoRA primary-subspace protection strength [0..1]"),
+    primary_protect_k: Optional[int] = typer.Option(
+        None,
+        "--primary-protect-k",
+        help="Explicit top-k singular directions protected per prior adapter (default: 88% energy)",
+    ),
+    rho_threshold: float = typer.Option(
+        0.0,
+        "--rho-threshold",
+        help="Minimum subspace interference rho_12 required before applying OPLoRA projection",
+    ),
     max_frob: float = typer.Option(0.28, help="Hard ||BA||_F norm cap"),
     campaign: str = typer.Option("surgery", help="Campaign name"),
     model_id: str = typer.Option("DeepSeek-V4.1-Flash-1214", help="Base model identifier"),
@@ -496,6 +506,8 @@ def cmd_surgery_merge_loras(
         target_rank=target_rank,
         oplora_eta=oplora_eta,
         max_frob=max_frob,
+        primary_protect_k=primary_protect_k,
+        rho_threshold=rho_threshold,
     )
     if save:
         ledger, _ = _ctx(data_dir, None)

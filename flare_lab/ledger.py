@@ -97,6 +97,10 @@ HIGHER_IS_BETTER: dict[str, bool] = {
     "tc01_clean_utility": True,
     "tc01_warmind_retention": True,
     "global_erank_mean": True,
+    "energy_retained": True,
+    "post_rho_mean": False,
+    "ccf_anchor_var_ratio": False,
+    "ccf_energy_retained": True,
 }
 
 
