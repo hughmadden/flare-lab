@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -316,11 +317,102 @@ class FlareClient:
         data, _, _ = self.request_json("GET", "/admin/loras", admin=True)
         return data
 
+    def push_lora(
+        self,
+        name: str,
+        path: str | Path,
+        *,
+        scale: float = 1.0,
+        aliases: list[dict[str, Any]] | None = None,
+        sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Hot-load a LoRA adapter via `POST /admin/loras` (Helios auto-assigns a free slot)."""
+        payload: dict[str, Any] = {
+            "name": str(name),
+            "path": str(path),
+            "scale": float(scale),
+        }
+        if aliases is not None:
+            payload["aliases"] = list(aliases)
+        if sha256 is not None:
+            payload["sha256"] = str(sha256)
+        data, _, _ = self.request_json("POST", "/admin/loras", admin=True, payload=payload)
+        return data
+
+    def delete_lora(self, name: str, *, wait_ms: int | None = None) -> dict[str, Any]:
+        """Unload a hot-loaded LoRA adapter via `DELETE /admin/loras/{name}`."""
+        safe_name = quote(str(name), safe="")
+        path = f"/admin/loras/{safe_name}"
+        if wait_ms is not None:
+            path = f"{path}?wait_ms={int(wait_ms)}"
+        data, _, _ = self.request_json("DELETE", path, admin=True)
+        return data
+
     def set_lora_scale(self, name: str, scale: float) -> dict[str, Any]:
         safe_name = quote(name, safe="")
         data, _, _ = self.request_json(
             "PATCH", f"/admin/loras/{safe_name}", admin=True, payload={"scale": scale}
         )
+        return data
+
+    def push_steering(
+        self,
+        profile: int | None = None,
+        *,
+        ablations: list[dict[str, Any]] | None = None,
+        additives: list[dict[str, Any]] | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Configure or clear dynamic 4-stream steering via `POST /admin/steering`."""
+        payload: dict[str, Any] = {"clear": bool(clear)}
+        if profile is not None:
+            payload["profile"] = int(profile)
+        if ablations is not None:
+            payload["ablations"] = list(ablations)
+        if additives is not None:
+            payload["additives"] = list(additives)
+        data, _, _ = self.request_json("POST", "/admin/steering", admin=True, payload=payload)
+        return data
+
+    def push_router_bias(
+        self,
+        profile: int | None = None,
+        *,
+        layers: list[dict[str, Any]] | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Configure or clear MoE router logit biases via `POST /admin/router_bias`."""
+        payload: dict[str, Any] = {"clear": bool(clear)}
+        if profile is not None:
+            payload["profile"] = int(profile)
+        if layers is not None:
+            payload["layers"] = list(layers)
+        data, _, _ = self.request_json("POST", "/admin/router_bias", admin=True, payload=payload)
+        return data
+
+    def push_engram_overlay(
+        self,
+        *,
+        deltas: list[dict[str, Any]] | None = None,
+        untrusted_scale: float | None = None,
+        untrusted_dampen: list[dict[str, Any]] | None = None,
+        untrusted_marker: list[float] | None = None,
+        untrusted_layer_markers: list[dict[str, Any]] | None = None,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Configure or clear CPU Shadow Engram overlays via `POST /admin/engram_overlay`."""
+        payload: dict[str, Any] = {"clear": bool(clear)}
+        if deltas is not None:
+            payload["deltas"] = list(deltas)
+        if untrusted_scale is not None:
+            payload["untrusted_scale"] = float(untrusted_scale)
+        if untrusted_dampen is not None:
+            payload["untrusted_dampen"] = list(untrusted_dampen)
+        if untrusted_marker is not None:
+            payload["untrusted_marker"] = [float(x) for x in untrusted_marker]
+        if untrusted_layer_markers is not None:
+            payload["untrusted_layer_markers"] = list(untrusted_layer_markers)
+        data, _, _ = self.request_json("POST", "/admin/engram_overlay", admin=True, payload=payload)
         return data
 
     def list_traces(self, *, limit: int = 50) -> dict[str, Any]:

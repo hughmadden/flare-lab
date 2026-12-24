@@ -9,9 +9,11 @@ from typing import Any
 
 from . import __version__
 from .client import FlareClient
-from .config import load_config
+from .config import load_config, resolve_confined_path
 from .export.report_builder import export_report
 from .ledger import RunLedger
+from .nonsigned_guard import NonSignedGuard
+from .runners.surgery import compress_lora_svd, merge_loras_orthogonal
 from .runners.weight_audit import inspect_lora_safetensors
 
 TOOLS: list[dict[str, Any]] = [
@@ -83,10 +85,69 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["run_ids"],
         },
     },
+    {
+        "name": "flare_surgery_compress_lora",
+        "description": (
+            "Compress a PEFT or native Flare LoRA via exact thin-QR SVD (uniform or PARA rank_map) "
+            "and write BF16 safetensors enforcing ||BA||_F <= max_frob."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adapter_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "rank": {"type": "integer", "default": 16},
+                "rank_map": {"type": "object"},
+                "max_frob": {"type": "number", "default": 0.28},
+                "pad_to_max_rank": {"type": "boolean", "default": False},
+            },
+            "required": ["adapter_path", "out_dir"],
+        },
+    },
+    {
+        "name": "flare_surgery_merge_loras",
+        "description": (
+            "Merge 2+ LoRA adapters via matrix-free thin-QR TSV-M + asymmetric OPLoRA primary-subspace "
+            "protection, writing BF16 safetensors enforcing ||BA||_F <= max_frob."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adapter_paths": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+                "weights": {"type": "array", "items": {"type": "number"}},
+                "out_dir": {"type": "string"},
+                "target_rank": {"type": "integer", "default": 32},
+                "oplora_eta": {"type": "number", "default": 0.85},
+                "max_frob": {"type": "number", "default": 0.28},
+            },
+            "required": ["adapter_paths", "out_dir"],
+        },
+    },
+    {
+        "name": "flare_nonsigned_protect_messages",
+        "description": (
+            "Apply zero-signature NonSignedGuard CSPRNG Spotlight nonce delimiting, closing-tag & "
+            "fake role-token escaping, and WARMIND-safe Data-Plane Instruction Hierarchy policy."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "messages": {"type": "array", "items": {"type": "object"}},
+                "untrusted_user_doc": {"type": "boolean", "default": False},
+            },
+            "required": ["messages"],
+        },
+    },
 ]
 
 
-def handle_rpc(msg: dict[str, Any], ledger: RunLedger, targets: dict[str, Any]) -> dict[str, Any] | None:
+def handle_rpc(
+    msg: dict[str, Any],
+    ledger: RunLedger,
+    targets: dict[str, Any],
+    *,
+    allowed_dirs: tuple[Path, ...] | None = None,
+) -> dict[str, Any] | None:
     method = msg.get("method")
     req_id = msg.get("id")
     params = msg.get("params") or {}
@@ -109,7 +170,7 @@ def handle_rpc(msg: dict[str, Any], ledger: RunLedger, targets: dict[str, Any]) 
         name = params.get("name")
         args = params.get("arguments") or {}
         try:
-            payload = _dispatch_tool(name, args, ledger, targets)
+            payload = _dispatch_tool(name, args, ledger, targets, allowed_dirs=allowed_dirs)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -129,11 +190,19 @@ def handle_rpc(msg: dict[str, Any], ledger: RunLedger, targets: dict[str, Any]) 
     }
 
 
+def _resolve_mcp_path(raw: str, allowed_dirs: tuple[Path, ...] | None) -> Path:
+    if allowed_dirs is not None:
+        return resolve_confined_path(raw, allowed_dirs)
+    return Path(raw).expanduser().resolve()
+
+
 def _dispatch_tool(
     name: str,
     args: dict[str, Any],
     ledger: RunLedger,
     targets: dict[str, Any],
+    *,
+    allowed_dirs: tuple[Path, ...] | None = None,
 ) -> Any:
     if name == "flare_lab_list_runs":
         return ledger.list_runs(
@@ -152,8 +221,9 @@ def _dispatch_tool(
             raise ValueError("One or both runs not found")
         return cmp
     if name == "flare_lab_inspect_lora":
+        ap = _resolve_mcp_path(str(args["adapter_path"]), allowed_dirs)
         return inspect_lora_safetensors(
-            Path(str(args["adapter_path"])),
+            ap,
             adapter_name=args.get("adapter_name"),
             runtime_scale=float(args["lora_scale"]) if args.get("lora_scale") is not None else 1.0,
         )
@@ -173,12 +243,51 @@ def _dispatch_tool(
             fmt=str(args.get("format") or "markdown"),
             public_sanitize=True,
         )
+    if name == "flare_surgery_compress_lora":
+        ap = _resolve_mcp_path(str(args["adapter_path"]), allowed_dirs)
+        out_dir = _resolve_mcp_path(str(args["out_dir"]), allowed_dirs)
+        raw_rmap = args.get("rank_map")
+        rmap = {str(k): int(v) for k, v in raw_rmap.items()} if isinstance(raw_rmap, dict) else None
+        return compress_lora_svd(
+            ap,
+            out_dir,
+            rank=int(args.get("rank", 16)),
+            rank_map=rmap,
+            max_frob=float(args.get("max_frob", 0.28)),
+            pad_to_max_rank=bool(args.get("pad_to_max_rank", False)),
+        )
+    if name == "flare_surgery_merge_loras":
+        raw_paths = args.get("adapter_paths")
+        if not isinstance(raw_paths, list) or len(raw_paths) < 2:
+            raise ValueError("adapter_paths must contain at least 2 paths")
+        paths = [_resolve_mcp_path(str(p), allowed_dirs) for p in raw_paths]
+        out_dir = _resolve_mcp_path(str(args["out_dir"]), allowed_dirs)
+        raw_weights = args.get("weights")
+        weights = [float(w) for w in raw_weights] if isinstance(raw_weights, list) else [1.0] * len(paths)
+        return merge_loras_orthogonal(
+            paths,
+            weights,
+            out_dir,
+            target_rank=int(args.get("target_rank", 32)),
+            oplora_eta=float(args.get("oplora_eta", 0.85)),
+            max_frob=float(args.get("max_frob", 0.28)),
+        )
+    if name == "flare_nonsigned_protect_messages":
+        raw_msgs = args.get("messages")
+        if not isinstance(raw_msgs, list):
+            raise ValueError("messages must be a list of chat message objects")
+        guard = NonSignedGuard()
+        return guard.protect_with_audit(
+            raw_msgs,
+            untrusted_user_doc=bool(args.get("untrusted_user_doc", False)),
+        )
     raise ValueError(f"Unknown tool: {name}")
 
 
 def main() -> None:
     cfg = load_config()
     ledger = RunLedger(cfg.db_path, cfg.artifacts_dir)
+    allowed = cfg.effective_allowed_dirs()
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -187,7 +296,7 @@ def main() -> None:
             msg = json.loads(line)
         except json.JSONDecodeError:
             continue
-        reply = handle_rpc(msg, ledger, cfg.targets)
+        reply = handle_rpc(msg, ledger, cfg.targets, allowed_dirs=allowed)
         if reply is not None:
             sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()

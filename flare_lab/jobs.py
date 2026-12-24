@@ -21,6 +21,7 @@ from .runners.fidelity_kl import run_fidelity_kl
 from .runners.ingest import ingest_receipt_file
 from .runners.layer_drift import apply_ccf_lora_surgery, run_layer_drift
 from .runners.serving_bench import run_lora_scale_sweep, run_security_probe
+from .runners.surgery import compress_lora_svd, merge_loras_orthogonal
 from .runners.weight_audit import inspect_lora_safetensors
 
 
@@ -199,6 +200,110 @@ class JobManager:
                         "ccf_layers_filtered": len(res["layers_filtered"]),
                     },
                     artifacts={"ccf_preview": res["artifact"]},
+                    tags=tags,
+                )
+            elif kind == "surgery_compress_lora":
+                adapter_path = self._resolve_local_file(params.get("adapter_path"), "adapter_path")
+                rank = int(params.get("rank", 16))
+                out_raw = params.get("out_dir") or str(
+                    self.config.data_dir / "surgery_outputs" / f"{adapter_path.stem}-r{rank}-{job_id}"
+                )
+                out_dir = self._resolve_local_file(out_raw, "out_dir")
+                raw_rank_map = params.get("rank_map")
+                rank_map = (
+                    {str(k): int(v) for k, v in raw_rank_map.items()}
+                    if isinstance(raw_rank_map, dict)
+                    else None
+                )
+                max_frob = float(params.get("max_frob", 0.28))
+                pad_to_max_rank = bool(params.get("pad_to_max_rank", False))
+                progress_cb(0.25, f"compressing LoRA via thin-QR SVD (rank={rank})")
+                res = compress_lora_svd(
+                    adapter_path,
+                    out_dir,
+                    rank=rank,
+                    rank_map=rank_map,
+                    max_frob=max_frob,
+                    pad_to_max_rank=pad_to_max_rank,
+                    max_file_bytes=self.config.max_local_file_bytes,
+                )
+                run = self.ledger.record_run(
+                    campaign=campaign,
+                    suite="surgery_compress_lora",
+                    title=title or f"SVD Compress LoRA ({out_dir.name})",
+                    target={
+                        "endpoint_alias": "offline",
+                        "hardware_class": "CPU-Offline",
+                        "model_id": str(params.get("model_id") or "DeepSeek-V4.1-Flash-1214"),
+                        "core_id": "surgery-svd",
+                        "vision_enabled": True,
+                        "reasoning_mode": "n/a",
+                        "reasoning_effort": "n/a",
+                    },
+                    intervention={
+                        "kind": "surgery_compress_lora",
+                        "adapter_name": out_dir.name,
+                        "lora_scale": 1.0,
+                        "rank": rank,
+                        "pad_to_max_rank": pad_to_max_rank,
+                    },
+                    summary_metrics=res["summary_metrics"],
+                    artifacts=res["artifacts"],
+                    tags=tags,
+                )
+            elif kind == "surgery_merge_loras":
+                raw_paths = params.get("adapter_paths")
+                if not isinstance(raw_paths, list) or len(raw_paths) < 2:
+                    raise ValueError("'adapter_paths' must be a list of at least 2 adapter paths")
+                resolved_paths = [
+                    self._resolve_local_file(p, f"adapter_paths[{idx}]")
+                    for idx, p in enumerate(raw_paths)
+                ]
+                out_raw = params.get("out_dir") or str(
+                    self.config.data_dir / "surgery_outputs" / f"merged-{job_id}"
+                )
+                out_dir = self._resolve_local_file(out_raw, "out_dir")
+                raw_weights = params.get("weights")
+                weights = (
+                    [float(w) for w in raw_weights]
+                    if isinstance(raw_weights, list)
+                    else [1.0] * len(resolved_paths)
+                )
+                target_rank = int(params.get("target_rank", 32))
+                oplora_eta = float(params.get("oplora_eta", 0.85))
+                max_frob = float(params.get("max_frob", 0.28))
+                progress_cb(0.25, f"merging {len(resolved_paths)} LoRAs via thin-QR OPLoRA/TSV-M")
+                res = merge_loras_orthogonal(
+                    resolved_paths,
+                    weights,
+                    out_dir,
+                    target_rank=target_rank,
+                    oplora_eta=oplora_eta,
+                    max_frob=max_frob,
+                    max_file_bytes=self.config.max_local_file_bytes,
+                )
+                run = self.ledger.record_run(
+                    campaign=campaign,
+                    suite="surgery_merge_loras",
+                    title=title or f"Orthogonal LoRA Merge ({out_dir.name})",
+                    target={
+                        "endpoint_alias": "offline",
+                        "hardware_class": "CPU-Offline",
+                        "model_id": str(params.get("model_id") or "DeepSeek-V4.1-Flash-1214"),
+                        "core_id": "surgery-merge",
+                        "vision_enabled": True,
+                        "reasoning_mode": "n/a",
+                        "reasoning_effort": "n/a",
+                    },
+                    intervention={
+                        "kind": "surgery_merge_loras",
+                        "adapter_name": out_dir.name,
+                        "lora_scale": 1.0,
+                        "target_rank": target_rank,
+                        "oplora_eta": oplora_eta,
+                    },
+                    summary_metrics=res["summary_metrics"],
+                    artifacts=res["artifacts"],
                     tags=tags,
                 )
             elif kind == "ingest":

@@ -60,7 +60,7 @@ class LabConfig:
     max_local_file_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap for HTTP jobs
 
     def effective_allowed_dirs(self) -> tuple[Path, ...]:
-        """Directories HTTP-submitted file jobs (`ingest`, `inspect_lora`, `ccf_surgery`) may access."""
+        """Directories HTTP-submitted file jobs (`ingest`, `inspect_lora`, `ccf_surgery`, `surgery_*`) may access."""
         if self.allowed_local_dirs:
             return tuple(p.expanduser().resolve() for p in self.allowed_local_dirs)
         return (self.data_dir.expanduser().resolve(),)

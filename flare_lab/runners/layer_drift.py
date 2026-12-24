@@ -6,11 +6,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-from safetensors.numpy import save_file
 
 from ..client import FlareClient
 from ..stats import contrastive_covariance_filter, gram_schmidt_orthogonalize
-from .weight_audit import _read_safetensors_bf16_safe, PEFT_RE, NATIVE_RE
+from .weight_audit import (
+    NATIVE_RE,
+    PEFT_RE,
+    _canonical_proj,
+    _read_safetensors_bf16_safe,
+    resolve_adapter_files,
+    resolve_proj_lookup,
+    write_safetensors_bf16_safe,
+)
+
+# Re-export canonical BF16 writer under historical internal name for backward compatibility
+_encode_bf16_safetensors = write_safetensors_bf16_safe
 
 
 def run_layer_drift(
@@ -167,73 +177,34 @@ def extract_nx_orthogonal_directions(
     }
 
 
-def _encode_bf16_safetensors(
-    path: Path,
-    tensors: dict[str, tuple[np.ndarray, str]],
-    metadata: dict[str, str],
-) -> None:
-    """Write safetensors preserving exact original tensor dtypes (`BF16`/`F16`/`F32`/`F64`)."""
-    import json
-
-    header: dict[str, Any] = {}
-    if metadata:
-        header["__metadata__"] = dict(metadata)
-    chunks: list[bytes] = []
-    offset = 0
-    for key in sorted(tensors):
-        arr, dtype = tensors[key]
-        if dtype == "BF16":
-            f32 = np.ascontiguousarray(arr, dtype="<f4")
-            u32 = f32.view("<u4")
-            # Round-to-nearest-even FP32 -> BF16
-            rounding = ((u32 >> 16) & 1) + np.uint32(0x7FFF)
-            u16 = ((u32 + rounding) >> 16).astype("<u2")
-            raw = u16.tobytes()
-            dt_str = "BF16"
-        elif dtype == "F16":
-            raw = np.ascontiguousarray(arr, dtype="<f2").tobytes()
-            dt_str = "F16"
-        elif dtype == "F64":
-            raw = np.ascontiguousarray(arr, dtype="<f8").tobytes()
-            dt_str = "F64"
-        else:
-            raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
-            dt_str = "F32"
-        header[key] = {
-            "dtype": dt_str,
-            "shape": list(arr.shape),
-            "data_offsets": [offset, offset + len(raw)],
-        }
-        chunks.append(raw)
-        offset += len(raw)
-
-    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (8 - (len(hdr_bytes) % 8)) % 8
-    hdr_bytes += b" " * pad
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as fh:
-        fh.write(len(hdr_bytes).to_bytes(8, "little"))
-        fh.write(hdr_bytes)
-        for chunk in chunks:
-            fh.write(chunk)
-
-
 def apply_ccf_lora_surgery(
     adapter_path: Path,
     output_path: Path,
     *,
-    cov_anchor_by_layer: dict[int, np.ndarray],
+    cov_anchor_by_layer: dict[int, np.ndarray] | None = None,
     cov_target_by_layer: dict[int, np.ndarray] | None = None,
+    proj_covs: dict[str, tuple[np.ndarray, np.ndarray | None]] | None = None,
     lambda_reg: float = 0.5,
     preserve_norm: bool = True,
     max_file_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Apply closed-form Contrastive Covariance Filtering (CCF) preserving original tensor dtypes."""
+    """Apply closed-form Contrastive Covariance Filtering (CCF) preserving original tensor dtypes.
+
+    Supports projection-specific `(anchor_cov, target_cov)` matrices via `proj_covs` (keyed by
+    projection name such as `wq_b`, `wo_b`, `w2`, or full module name), falling back to
+    `cov_anchor_by_layer[layer]` when `d_in` matches.
+    """
+    st_file, _ = resolve_adapter_files(adapter_path)
     tensors, metadata, orig_dtypes = _read_safetensors_bf16_safe(
-        adapter_path, max_file_bytes=max_file_bytes
+        st_file, max_file_bytes=max_file_bytes
     )
+    anchor_by_layer = cov_anchor_by_layer or {}
+    target_by_layer = cov_target_by_layer or {}
+
     out_tensors: dict[str, tuple[np.ndarray, str]] = {}
     layers_filtered: set[int] = set()
+    projections_filtered: set[str] = set()
+    modules_filtered = 0
     energies: list[float] = []
     anchor_ratios: list[float] = []
 
@@ -243,20 +214,57 @@ def apply_ccf_lora_surgery(
         m_nat = NATIVE_RE.search(key) if not m_peft else None
         is_a = False
         layer = -1
+        raw_proj = ""
+        canon_proj = ""
         transpose_back = False
         if m_peft and m_peft.group(3) == "A":
             is_a = True
             layer = int(m_peft.group(1))
+            raw_proj = m_peft.group(2)
+            canon_proj = _canonical_proj(raw_proj)
         elif m_nat and m_nat.group(3) == "a":
             is_a = True
             layer = int(m_nat.group(1))
+            raw_proj = m_nat.group(2)
+            canon_proj = _canonical_proj(raw_proj)
             transpose_back = True
 
-        if is_a and layer in cov_anchor_by_layer:
+        if is_a:
             a_work = arr.T if transpose_back else arr
-            sa = cov_anchor_by_layer[layer]
-            if a_work.shape[1] == sa.shape[0]:
-                st = cov_target_by_layer.get(layer) if cov_target_by_layer else None
+            d_in = int(a_work.shape[1])
+            sa: np.ndarray | None = None
+            st: np.ndarray | None = None
+
+            # 1. Prefer projection-specific (anchor_cov, target_cov) when d_in matches
+            proj_entry = resolve_proj_lookup(
+                proj_covs,
+                layer=layer,
+                raw_proj=raw_proj,
+                canon_proj=canon_proj,
+                full_key=key,
+            )
+            if proj_entry is not None:
+                sa_cand_raw, st_cand_raw = proj_entry
+                sa_cand = np.asarray(sa_cand_raw, dtype=np.float64)
+                st_cand = (
+                    np.asarray(st_cand_raw, dtype=np.float64)
+                    if st_cand_raw is not None
+                    else None
+                )
+                if sa_cand.ndim == 2 and sa_cand.shape == (d_in, d_in):
+                    if st_cand is None or (st_cand.ndim == 2 and st_cand.shape == (d_in, d_in)):
+                        sa = sa_cand
+                        st = st_cand
+
+            # 2. Fallback to layer-level residual covariance when d_in matches
+            if sa is None and layer in anchor_by_layer:
+                sa_layer = np.asarray(anchor_by_layer[layer], dtype=np.float64)
+                if sa_layer.ndim == 2 and sa_layer.shape == (d_in, d_in):
+                    sa = sa_layer
+                    st_layer = target_by_layer.get(layer)
+                    st = np.asarray(st_layer, dtype=np.float64) if st_layer is not None else None
+
+            if sa is not None:
                 res = contrastive_covariance_filter(
                     a_work, sa, st, lambda_reg=lambda_reg, preserve_norm=preserve_norm
                 )
@@ -264,6 +272,8 @@ def apply_ccf_lora_surgery(
                 out_arr = a_filt.T if transpose_back else a_filt  # type: ignore[union-attr]
                 out_tensors[key] = (out_arr, orig_dt)
                 layers_filtered.add(layer)
+                projections_filtered.add(canon_proj)
+                modules_filtered += 1
                 energies.append(float(res["energy_retained"]))
                 anchor_ratios.append(float(res["anchor_variance_ratio"]))
                 continue
@@ -271,11 +281,13 @@ def apply_ccf_lora_surgery(
         out_tensors[key] = (arr, orig_dt)
 
     metadata["flare_lab_ccf_lambda"] = str(lambda_reg)
-    _encode_bf16_safetensors(output_path, out_tensors, metadata)
+    write_safetensors_bf16_safe(output_path, out_tensors, metadata)
 
     return {
         "output_path": str(output_path),
         "layers_filtered": sorted(layers_filtered),
+        "projections_filtered": sorted(projections_filtered),
+        "modules_filtered": modules_filtered,
         "mean_energy_retained": round(float(np.mean(energies)) if energies else 1.0, 6),
         "mean_anchor_variance_ratio": round(float(np.mean(anchor_ratios)) if anchor_ratios else 1.0, 6),
         "artifact": {
@@ -287,5 +299,7 @@ def apply_ccf_lora_surgery(
             "energy_retained": round(float(np.mean(energies)) if energies else 1.0, 6),
             "anchor_variance_ratio": round(float(np.mean(anchor_ratios)) if anchor_ratios else 1.0, 6),
             "layers_filtered": sorted(layers_filtered),
+            "projections_filtered": sorted(projections_filtered),
+            "modules_filtered": modules_filtered,
         },
     }

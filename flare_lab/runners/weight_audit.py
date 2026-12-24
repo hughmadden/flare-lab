@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import mmap
+import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,43 @@ def _canonical_proj(raw: str) -> str:
     return PROJ_ALIASES.get(raw, raw)
 
 
+def resolve_proj_lookup(
+    mapping: dict[str, Any] | None,
+    *,
+    layer: int,
+    raw_proj: str,
+    canon_proj: str,
+    full_key: str | None = None,
+) -> Any:
+    """Resolve a module- or projection-keyed mapping from most-specific to generic suffix."""
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    canon_leaf = canon_proj.rsplit(".", 1)[-1]
+    raw_leaf = raw_proj.rsplit(".", 1)[-1]
+    candidates: list[str] = []
+    if full_key:
+        candidates.append(full_key)
+    candidates.extend(
+        [
+            f"model.layers.{layer}.{raw_proj}",
+            f"layers.{layer}.{raw_proj}",
+            f"blocks.{layer}.{raw_proj}",
+            f"blocks.{layer}.{canon_proj}",
+            f"{layer}.{raw_proj}",
+            f"{layer}.{canon_proj}",
+            f"{layer}.{canon_leaf}",
+            raw_proj,
+            canon_proj,
+            canon_leaf,
+            raw_leaf,
+        ]
+    )
+    for key in candidates:
+        if key in mapping:
+            return mapping[key]
+    return None
+
+
 def _lookup_pattern(pattern_map: dict[str, Any], layer: int, raw_proj: str, canon_proj: str) -> float | None:
     if not isinstance(pattern_map, dict):
         return None
@@ -61,6 +100,85 @@ def _lookup_pattern(pattern_map: dict[str, Any], layer: int, raw_proj: str, cano
         if f".{layer}." in k and (raw_proj in k or canon_proj in k):
             return float(v)
     return None
+
+
+def resolve_adapter_files(adapter_path: Path) -> tuple[Path, Path]:
+    """Resolve a LoRA directory or `.safetensors` file to `(st_file, cfg_file)`."""
+    p = adapter_path.expanduser().resolve()
+    if p.is_dir():
+        st_file = p / "adapter_model.safetensors"
+        cfg_file = p / "adapter_config.json"
+        if not st_file.exists():
+            matches = sorted(p.glob("*.safetensors"))
+            if not matches:
+                raise FileNotFoundError(f"No .safetensors file found in {p}")
+            st_file = matches[0]
+    else:
+        st_file = p
+        cfg_file = p.parent / "adapter_config.json"
+    if not st_file.is_file():
+        raise FileNotFoundError(f"LoRA safetensors not found: {st_file}")
+    return st_file, cfg_file
+
+
+def write_safetensors_bf16_safe(
+    path: Path,
+    tensors: dict[str, tuple[np.ndarray, str]],
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Write safetensors with exact round-to-nearest-even BF16 support and zero Torch dependency."""
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+    chunks: list[bytes] = []
+    offset = 0
+    for key in sorted(tensors):
+        arr, dtype_raw = tensors[key]
+        dtype = str(dtype_raw).upper()
+        if dtype == "BF16":
+            f32 = np.ascontiguousarray(arr, dtype="<f4")
+            u32 = f32.view("<u4")
+            # IEEE-754 round-to-nearest-even FP32 -> BF16 with NaN quietening guard
+            is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+            rounding = ((u32 >> np.uint32(16)) & np.uint32(1)) + np.uint32(0x7FFF)
+            u16 = ((u32 + rounding) >> np.uint32(16)).astype("<u2")
+            if np.any(is_nan):
+                u16 = np.where(is_nan, np.uint16(0x7FC0), u16)
+            raw = u16.tobytes()
+            dt_str = "BF16"
+        elif dtype == "F16":
+            raw = np.ascontiguousarray(arr, dtype="<f2").tobytes()
+            dt_str = "F16"
+        elif dtype == "F64":
+            raw = np.ascontiguousarray(arr, dtype="<f8").tobytes()
+            dt_str = "F64"
+        else:
+            raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+            dt_str = "F32"
+        header[key] = {
+            "dtype": dt_str,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    hdr_bytes += b" " * pad
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(len(hdr_bytes).to_bytes(8, "little"))
+            fh.write(hdr_bytes)
+            for chunk in chunks:
+                fh.write(chunk)
+        tmp_path.replace(path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _stream_blake2b_hex(path: Path, *, max_bytes: int | None = None) -> str:
@@ -147,53 +265,39 @@ def _decode_mmap_tensor(
         return np.asarray(sf.get_tensor(key), dtype=np.float64)
 
 
-def inspect_lora_safetensors(
+def load_lora_modules(
     adapter_path: Path,
     *,
-    adapter_name: str | None = None,
     runtime_scale: float = 1.0,
     override_scale: float | None = None,
     max_file_bytes: int | None = DEFAULT_MAX_ADAPTER_BYTES,
 ) -> dict[str, Any]:
-    """Inspect a LoRA directory or `.safetensors` file and return complete SVD & saturation metrics.
-
-    `runtime_scale` (default `1.0`) multiplies the intrinsic PEFT `lora_alpha / r` scale from
-    `adapter_config.json`, matching Flare runtime `lora_scale` semantics.
-    Use `override_scale` only to replace intrinsic PEFT scale completely.
-    """
+    """Load PEFT or native-blocks LoRA A/B factor pairs normalized to canonical `[r, d_in]` / `[d_out, r]`."""
     p = adapter_path.expanduser().resolve()
-    if p.is_dir():
-        st_file = p / "adapter_model.safetensors"
-        cfg_file = p / "adapter_config.json"
-        if not st_file.exists():
-            matches = sorted(p.glob("*.safetensors"))
-            if not matches:
-                raise FileNotFoundError(f"No .safetensors file found in {p}")
-            st_file = matches[0]
-    else:
-        st_file = p
-        cfg_file = p.parent / "adapter_config.json"
-
-    if not st_file.is_file():
-        raise FileNotFoundError(f"LoRA safetensors not found: {st_file}")
+    st_file, cfg_file = resolve_adapter_files(p)
 
     cfg: dict[str, Any] = {}
     if cfg_file.is_file():
         cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
 
-    tensors, _, _ = _read_safetensors_bf16_safe(st_file, max_file_bytes=max_file_bytes)
+    tensors, metadata, orig_dtypes = _read_safetensors_bf16_safe(st_file, max_file_bytes=max_file_bytes)
     digest = _stream_blake2b_hex(st_file, max_bytes=max_file_bytes)
 
-    pairs: dict[tuple[int, str, str], dict[str, np.ndarray]] = {}
+    pairs: dict[tuple[int, str, str], dict[str, Any]] = {}
+    passthrough: dict[str, tuple[np.ndarray, str]] = {}
     detected_format = "peft"
     for key, arr in tensors.items():
+        orig_dt = orig_dtypes.get(key, "F32")
         m_peft = PEFT_RE.search(key)
         if m_peft:
             layer = int(m_peft.group(1))
             raw_proj = m_peft.group(2)
             canon_proj = _canonical_proj(raw_proj)
             side = m_peft.group(3)
-            pairs.setdefault((layer, raw_proj, canon_proj), {})[side] = arr
+            entry = pairs.setdefault((layer, raw_proj, canon_proj), {"native_transposed": False})
+            entry[side] = arr
+            entry[f"key_{side}"] = key
+            entry[f"dtype_{side}"] = orig_dt
             continue
         m_nat = NATIVE_RE.search(key)
         if m_nat:
@@ -202,7 +306,12 @@ def inspect_lora_safetensors(
             raw_proj = m_nat.group(2)
             canon_proj = _canonical_proj(raw_proj)
             side = "A" if m_nat.group(3) == "a" else "B"
-            pairs.setdefault((layer, raw_proj, canon_proj), {})[side] = arr.T
+            entry = pairs.setdefault((layer, raw_proj, canon_proj), {"native_transposed": True})
+            entry[side] = arr.T
+            entry[f"key_{side}"] = key
+            entry[f"dtype_{side}"] = orig_dt
+            continue
+        passthrough[key] = (arr, orig_dt)
 
     if not pairs:
         raise ValueError(f"No LoRA A/B pairs recognized in {st_file} (keys sample: {list(tensors)[:4]})")
@@ -213,19 +322,13 @@ def inspect_lora_safetensors(
     alpha_pat = cfg.get("alpha_pattern") or {}
     rank_pat = cfg.get("rank_pattern") or {}
 
-    modules: list[dict[str, Any]] = []
-    all_sigmas: list[np.ndarray] = []
-    total_params = 0
-    layers_set: set[int] = set()
-    projs_set: set[str] = set()
-
+    loaded_modules: list[dict[str, Any]] = []
     for (layer, raw_proj, canon_proj), ab in sorted(pairs.items()):
         if "A" not in ab or "B" not in ab:
             continue
-        a_mat = ab["A"]
-        b_mat = ab["B"]
+        a_mat = np.asarray(ab["A"], dtype=np.float64)
+        b_mat = np.asarray(ab["B"], dtype=np.float64)
         r = int(a_mat.shape[0])
-        total_params += int(a_mat.size + b_mat.size)
 
         if override_scale is not None:
             scale = float(override_scale)
@@ -248,6 +351,80 @@ def inspect_lora_safetensors(
                 peft_scale = 1.0
             scale = peft_scale * float(runtime_scale)
 
+        loaded_modules.append(
+            {
+                "layer": layer,
+                "raw_proj": raw_proj,
+                "canon_proj": canon_proj,
+                "key_a": str(ab["key_A"]),
+                "key_b": str(ab["key_B"]),
+                "dtype_a": str(ab["dtype_A"]),
+                "dtype_b": str(ab["dtype_B"]),
+                "native_transposed": bool(ab["native_transposed"]),
+                "A": a_mat,
+                "B": b_mat,
+                "rank": r,
+                "alpha": float(alpha),
+                "scale": float(scale),
+            }
+        )
+
+    if not loaded_modules:
+        raise ValueError(f"No complete LoRA A/B pairs found in {st_file}")
+
+    return {
+        "adapter_path": p,
+        "st_file": st_file,
+        "cfg_file": cfg_file,
+        "cfg": cfg,
+        "metadata": metadata,
+        "digest": digest,
+        "format": detected_format,
+        "modules": loaded_modules,
+        "passthrough": passthrough,
+    }
+
+
+def inspect_lora_safetensors(
+    adapter_path: Path,
+    *,
+    adapter_name: str | None = None,
+    runtime_scale: float = 1.0,
+    override_scale: float | None = None,
+    max_file_bytes: int | None = DEFAULT_MAX_ADAPTER_BYTES,
+) -> dict[str, Any]:
+    """Inspect a LoRA directory or `.safetensors` file and return complete SVD & saturation metrics.
+
+    `runtime_scale` (default `1.0`) multiplies the intrinsic PEFT `lora_alpha / r` scale from
+    `adapter_config.json`, matching Flare runtime `lora_scale` semantics.
+    Use `override_scale` only to replace intrinsic PEFT scale completely.
+    """
+    loaded = load_lora_modules(
+        adapter_path,
+        runtime_scale=runtime_scale,
+        override_scale=override_scale,
+        max_file_bytes=max_file_bytes,
+    )
+    p: Path = loaded["adapter_path"]
+    digest: str = loaded["digest"]
+    detected_format: str = loaded["format"]
+
+    modules: list[dict[str, Any]] = []
+    all_sigmas: list[np.ndarray] = []
+    total_params = 0
+    layers_set: set[int] = set()
+    projs_set: set[str] = set()
+
+    for mod in loaded["modules"]:
+        a_mat = mod["A"]
+        b_mat = mod["B"]
+        r = int(mod["rank"])
+        layer = int(mod["layer"])
+        canon_proj = str(mod["canon_proj"])
+        alpha = float(mod["alpha"])
+        scale = float(mod["scale"])
+        total_params += int(a_mat.size + b_mat.size)
+
         svd = lora_factor_svd(a_mat, b_mat, scale=scale)
         layers_set.add(layer)
         projs_set.add(canon_proj)
@@ -257,8 +434,8 @@ def inspect_lora_safetensors(
                 "layer": layer,
                 "projection": canon_proj,
                 "rank": r,
-                "alpha": round(float(alpha), 4),
-                "scale": round(float(scale), 4),
+                "alpha": round(alpha, 4),
+                "scale": round(scale, 4),
                 "frobenius_ba": round(float(svd["frobenius_ba"]), 6),
                 "erank": round(float(svd["erank"]), 4),
                 "cond_num": round(float(svd["cond_num"]), 3),
