@@ -6,14 +6,30 @@ import html
 import re
 from typing import Any
 
-# Patterns that must never leak into external public reports
+# Symmetric patterns that must never leak into external public reports
+LAN_DOMAIN_RE = re.compile(r"\b[a-z0-9-]+\.lan\b", re.IGNORECASE)
+PRIVATE_IP_RE = re.compile(
+    r"\b(?:"
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+    r"192\.168\.\d{1,3}\.\d{1,3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+    r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+    r")\b"
+)
+LOCAL_HOME_PATH_RE = re.compile(r"/(?:home|Users)/[a-zA-Z0-9._-]+(?:/|\b)")
+LOCAL_SRV_PATH_RE = re.compile(r"/srv/[a-zA-Z0-9._-]+/")
+BEARER_SECRET_RE = re.compile(r"Bearer\s+[A-Za-z0-9_\-.]{16,}")
+API_KEY_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_\-]{20,}|gh[pou]_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b"
+)
+
 PUBLIC_LEAK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("lan_domain", re.compile(r"\b[a-z0-9-]+\.lan\b", re.IGNORECASE)),
-    ("rfc1918_ip", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
-    ("local_home_path", re.compile(r"/(?:home|Users)/[a-zA-Z0-9._-]+/")),
-    ("local_srv_path", re.compile(r"/srv/(?:dev|cache|build|models)/")),
-    ("bearer_secret", re.compile(r"Bearer\s+[A-Za-z0-9_\-.]{16,}")),
-    ("api_key_token", re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b")),
+    ("lan_domain", LAN_DOMAIN_RE),
+    ("private_ip", PRIVATE_IP_RE),
+    ("local_home_path", LOCAL_HOME_PATH_RE),
+    ("local_srv_path", LOCAL_SRV_PATH_RE),
+    ("bearer_secret", BEARER_SECRET_RE),
+    ("api_key_token", API_KEY_TOKEN_RE),
 ]
 
 
@@ -30,10 +46,12 @@ def scan_public_hygiene(text: str) -> dict[str, Any]:
 
 def _sanitize_text(text: str) -> str:
     cleaned = text
-    cleaned = re.sub(r"/(?:home|Users)/[a-zA-Z0-9._-]+/", "~/", cleaned)
-    cleaned = re.sub(r"/srv/(?:dev|cache|build|models)/", "/data/", cleaned)
-    cleaned = re.sub(r"\b[a-z0-9-]+\.lan\b", "local-host", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "127.0.0.1", cleaned)
+    cleaned = BEARER_SECRET_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = API_KEY_TOKEN_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = LOCAL_HOME_PATH_RE.sub(lambda m: "~/" if m.group(0).endswith("/") else "~", cleaned)
+    cleaned = LOCAL_SRV_PATH_RE.sub("/data/", cleaned)
+    cleaned = LAN_DOMAIN_RE.sub("local-host", cleaned)
+    cleaned = PRIVATE_IP_RE.sub("127.0.0.1", cleaned)
     return cleaned
 
 
@@ -100,8 +118,11 @@ def export_report(
     fmt: str = "markdown",
     public_sanitize: bool = True,
 ) -> dict[str, Any]:
-    """Generate a Markdown or standalone HTML report + leak-scanner verdict."""
+    """Generate a Markdown or standalone HTML report + leak-scanner verdict over BOTH content and quartet."""
     quartet = build_headline_quartet(runs)
+    if public_sanitize:
+        title = _sanitize_text(title)
+        quartet = {k: _sanitize_text(v) for k, v in quartet.items()}
 
     lines: list[str] = [
         f"# {title}",
@@ -154,7 +175,9 @@ def export_report(
     else:
         content = md_text
 
-    leak_check = scan_public_hygiene(content)
+    # Scan BOTH content and quartet so the clean badge covers every returned field
+    scan_blob = content + "\n" + "\n".join(quartet.values())
+    leak_check = scan_public_hygiene(scan_blob)
     return {
         "format": fmt,
         "content": content,

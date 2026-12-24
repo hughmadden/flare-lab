@@ -23,12 +23,11 @@ export type JobKind =
   | 'scale_sweep'
   | 'layer_drift'
   | 'decision_calibration'
-  | 'causal_swap'
   | 'knockout'
   | 'canary_tier0'
-  | 'serving_bench'
   | 'security_gate'
-  | 'ccf_surgery';
+  | 'ccf_surgery'
+  | 'ingest';
 
 export interface HealthResponse {
   status: string;
@@ -317,10 +316,10 @@ export interface MoeRouterDriftArtifact {
 
 export interface CcfPreviewArtifact {
   lambda_reg: number;
-  before_anchor_kl: number;
-  after_anchor_kl: number;
-  before_target_delta_nll: number;
-  after_target_delta_nll: number;
+  before_anchor_kl: number | null;
+  after_anchor_kl: number | null;
+  before_target_delta_nll: number | null;
+  after_target_delta_nll: number | null;
   energy_retained: number;
   layers_filtered: number[];
 }

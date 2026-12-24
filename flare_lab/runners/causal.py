@@ -77,15 +77,28 @@ def run_matched_norm_knockout(
         out = client.patched_forward(
             {
                 "token_ids": toks,
-                "layer": layer,
-                "mode": "ablate",
-                "direction": [float(x) for x in vec],
-                "compute_nll": True,
-                "start_pos": 1,
+                "patch_layer": layer,
+                "patch_layer_end": layer,
+                "patch_pos": -1,
+                "patch_mode": "directional_ablate",
+                "delta_vec": [float(x) for x in vec],
+                "return_logits": True,
+                "logits_pos": len(toks) - 2,
                 **arm_cfg,
             }
         )
-        return float(out.get("nll", base_nll)) - base_nll
+        if "nll" in out:
+            return float(out["nll"]) - base_nll
+        logits = out.get("logits")
+        if logits is not None and len(toks) >= 2:
+            arr = np.asarray(logits, dtype=np.float64).ravel()
+            target_id = int(toks[-1])
+            if 0 <= target_id < arr.size:
+                m = float(np.max(arr))
+                lse = m + math.log(float(np.sum(np.exp(arr - m))))
+                last_nll = -(float(arr[target_id]) - lse)
+                return last_nll - base_nll
+        return 0.0
 
     if progress_cb:
         progress_cb(0.25, "running target direction knockout")

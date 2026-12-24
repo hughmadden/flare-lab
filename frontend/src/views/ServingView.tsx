@@ -430,10 +430,10 @@ export function ServingView({
         <EmptyArtifactState
           artifactKey="concurrency_matrix"
           title="No Concurrency Matrix Artifact in This Run"
-          description="Pick a run containing concurrency_matrix to view realistic 300k Code & Prose C=1/C=4/C=8 throughput and TTFT."
+          description="Pick a run containing concurrency_matrix or launch scale_sweep from Experiment Launcher."
           runs={runs}
           onSelectRun={onSelectRun}
-          suggestedJobKind="serving_bench"
+          suggestedJobKind="scale_sweep"
           onLaunchJobKind={onLaunchJobKind}
         />
       )}

@@ -55,6 +55,29 @@ class LabConfig:
     artifacts_dir: Path
     targets: dict[str, TargetConfig] = field(default_factory=dict)
     frontend_dist_dir: Path | None = None
+    allowed_local_dirs: tuple[Path, ...] = ()
+    api_key: str | None = None
+    max_local_file_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap for HTTP jobs
+
+    def effective_allowed_dirs(self) -> tuple[Path, ...]:
+        """Directories HTTP-submitted file jobs (`ingest`, `inspect_lora`, `ccf_surgery`) may access."""
+        if self.allowed_local_dirs:
+            return tuple(p.expanduser().resolve() for p in self.allowed_local_dirs)
+        return (self.data_dir.expanduser().resolve(),)
+
+
+def resolve_confined_path(raw_path: str | Path, allowed_dirs: tuple[Path, ...]) -> Path:
+    """Resolve `raw_path` and verify it stays strictly within one of `allowed_dirs`."""
+    if not allowed_dirs:
+        raise PermissionError("No allowed local directories configured for HTTP file access")
+    candidate = Path(raw_path).expanduser().resolve()
+    for root in allowed_dirs:
+        resolved_root = root.expanduser().resolve()
+        if candidate.is_relative_to(resolved_root):
+            return candidate
+    raise PermissionError(
+        "Requested path is outside allowed_local_dirs; configure FLARE_LAB_ALLOWED_DIRS or use local CLI"
+    )
 
 
 def _resolve_secret(env_name: str | None, file_path: str | None) -> str | None:
@@ -110,6 +133,8 @@ def load_config(
     data_dir: Path | None = None,
     targets_path: Path | None = None,
     frontend_dist_dir: Path | None = None,
+    allowed_local_dirs: tuple[Path, ...] | None = None,
+    api_key: str | None = None,
 ) -> LabConfig:
     """Resolve LabConfig from explicit args or FLARE_LAB_* environment variables."""
     resolved_data = Path(
@@ -135,10 +160,23 @@ def load_config(
             candidate = Path(__file__).resolve().parent.parent / "frontend" / "dist"
             frontend_dist_dir = candidate if candidate.is_dir() else None
 
+    if allowed_local_dirs is None:
+        raw_allowed = os.environ.get("FLARE_LAB_ALLOWED_DIRS", "").strip()
+        extra = [Path(p).expanduser().resolve() for p in raw_allowed.split(":") if p.strip()]
+        allowed_tuple = tuple(dict.fromkeys([resolved_data, *extra]))
+    else:
+        allowed_tuple = tuple(p.expanduser().resolve() for p in allowed_local_dirs)
+
+    resolved_api_key = api_key if api_key is not None else _resolve_secret(
+        "FLARE_LAB_API_KEY", os.environ.get("FLARE_LAB_API_KEY_FILE")
+    )
+
     return LabConfig(
         data_dir=resolved_data,
         db_path=db_path,
         artifacts_dir=artifacts_dir,
         targets=targets,
         frontend_dist_dir=frontend_dist_dir,
+        allowed_local_dirs=allowed_tuple,
+        api_key=resolved_api_key,
     )

@@ -169,7 +169,7 @@ def _run_teacher_forced(
             "token_ids": token_ids,
             "start_pos": 1,
             "top_k": top_k,
-            "include_per_token": False,
+            "include_per_token": True,
             "worst_k": 5,
             **baseline_arm,
             "compare_arm": candidate_arm,
@@ -192,14 +192,16 @@ def _run_teacher_forced(
                 "top1_flip": float(cmp.get("top1_flip_rate", 0.0)),
                 "top5_flip": float(cmp.get("top5_flip_rate", 0.0)),
                 "rank_shift": float(cmp.get("rank_shift_mean", 0.0)),
-                "scored_tokens": n_tok,
+                "scored_tokens": max(n_tok, 1),
             }
         )
-        per_pos_kls = cmp.get("per_token_kl_fwd") or [kl_f]
-        all_kl_fwd.extend(float(v) for v in per_pos_kls)
-        all_kl_rev.append(kl_r)
-        all_jsd.append(jsd)
-        all_delta_nll.append(d_nll)
+        per_pos_kls = cmp.get("per_token_kl_fwd")
+        if not per_pos_kls and isinstance(cmp.get("per_token"), list):
+            per_pos_kls = [float(p.get("kl_fwd", 0.0)) for p in cmp["per_token"] if isinstance(p, dict)]
+        all_kl_fwd.extend(float(v) for v in (per_pos_kls or [kl_f]))
+        all_kl_rev.extend([kl_r] * max(n_tok, 1))
+        all_jsd.extend([jsd] * max(n_tok, 1))
+        all_delta_nll.extend([d_nll] * max(n_tok, 1))
         for wp in cmp.get("worst_positions") or []:
             worst_flips.append(
                 {
@@ -228,6 +230,37 @@ def _run_teacher_forced(
     )
 
 
+def _split_chat_arm(arm: dict[str, Any], default_model: str) -> tuple[str, dict[str, Any]]:
+    """Convert an arm dict into `(model, extra_body)` compatible with Flare `/v1/chat/completions`.
+
+    Nests overlay parameters (`lora_slot`, `lora_scale`, `steering_scale`, `span_lora_slot`,
+    `span_lora_scale`, `steer_profile`, `router_profile`) inside `core_parameters` rather
+    than sending unknown top-level keys that Flare's chat endpoint ignores.
+    """
+    model = str(arm.get("model") or default_model)
+    core_keys = (
+        "lora_slot",
+        "lora_scale",
+        "steering_scale",
+        "span_lora_slot",
+        "span_lora_scale",
+        "steer_profile",
+        "router_profile",
+    )
+    core_params = dict(arm.get("core_parameters") or {})
+    extra: dict[str, Any] = {}
+    for k, v in arm.items():
+        if k in ("model", "core_parameters") or v is None:
+            continue
+        if k in core_keys:
+            core_params[k] = float(v)
+        else:
+            extra[k] = v
+    if core_params:
+        extra["core_parameters"] = core_params
+    return model, extra
+
+
 def _run_decode_logprob_kl(
     client: FlareClient,
     *,
@@ -239,10 +272,8 @@ def _run_decode_logprob_kl(
     top_logprobs: int,
     progress_cb: Callable[[float, str], None] | None,
 ) -> dict[str, Any]:
-    base_model = str(baseline_arm.get("model") or client.target.model_hint)
-    cand_model = str(candidate_arm.get("model") or base_model)
-    base_extra = {k: v for k, v in baseline_arm.items() if k != "model"}
-    cand_extra = {k: v for k, v in candidate_arm.items() if k != "model"}
+    base_model, base_extra = _split_chat_arm(baseline_arm, client.target.model_hint)
+    cand_model, cand_extra = _split_chat_arm(candidate_arm, base_model)
 
     by_domain: dict[str, list[dict[str, Any]]] = {}
     all_kl_fwd: list[float] = []
@@ -285,21 +316,13 @@ def _run_decode_logprob_kl(
         if n_steps == 0:
             continue
 
-        # Also attempt prompt NLL delta if ScoredPrefill /admin/observatory/nll is available
-        delta_nll = 0.0
-        try:
-            toks = client.tokenize(case["prompt"], add_bos=True)
-            b_nll = float(client.nll({"token_ids": toks, **baseline_arm}).get("nll", 0.0))
-            c_nll = float(client.nll({"token_ids": toks, **candidate_arm}).get("nll", 0.0))
-            delta_nll = c_nll - b_nll
-        except FlareClientError:
-            delta_nll = float(
-                np.mean([-c_steps[i]["logprob"] - (-b_steps[i]["logprob"]) for i in range(n_steps)])
-            )
-
+        # Score ONLY shared-prefix steps: once a greedy token flips at `pos`, record step `pos`
+        # (whose conditioning prefix 0..pos-1 was identical) and stop so diverged prefixes are
+        # never compared apples-to-oranges.
         case_kls: list[float] = []
         case_revs: list[float] = []
         case_jsds: list[float] = []
+        matched_nll_deltas: list[float] = []
         top1_flips = 0
         top5_flips = 0
         for pos in range(n_steps):
@@ -307,19 +330,24 @@ def _run_decode_logprob_kl(
             cs = c_steps[pos]
             kf, kr, jsd = union_support_divergences(bs["top"], cs["top"])
             if not math.isfinite(kf):
-                continue
+                break
             case_kls.append(kf)
             case_revs.append(kr)
             case_jsds.append(jsd)
+            matched_nll_deltas.append((-cs["logprob"]) - (-bs["logprob"]))
             all_kl_fwd.append(kf)
             all_kl_rev.append(kr)
             all_jsd.append(jsd)
             base_entropies.append(truncated_shannon_entropy(bs["top"]))
             cand_entropies.append(truncated_shannon_entropy(cs["top"]))
 
-            if bs["token"] != cs["token"]:
+            flipped = bs["token"] != cs["token"]
+            if flipped:
                 top1_flips += 1
-            b_top5 = set(list(bs["top"].keys())[:5])
+            b_top5 = {
+                tok
+                for tok, _ in sorted(bs["top"].items(), key=lambda kv: kv[1], reverse=True)[:5]
+            }
             if cs["token"] not in b_top5:
                 top5_flips += 1
 
@@ -335,6 +363,18 @@ def _run_decode_logprob_kl(
                     "cand_top5": _top5_probs(cs["top"]),
                 }
             )
+            if flipped:
+                break
+
+        # Prefer exact prompt NLL delta via ScoredPrefill /admin/observatory/nll; else matched-prefix delta
+        delta_nll = float(np.mean(matched_nll_deltas)) if matched_nll_deltas else 0.0
+        try:
+            toks = client.tokenize(case["prompt"], add_bos=True)
+            b_nll = float(client.nll({"token_ids": toks, **baseline_arm}).get("nll", 0.0))
+            c_nll = float(client.nll({"token_ids": toks, **candidate_arm}).get("nll", 0.0))
+            delta_nll = c_nll - b_nll
+        except FlareClientError:
+            pass
 
         if case_kls:
             total_scored += len(case_kls)
@@ -409,17 +449,19 @@ def _finalize_kl_output(
 ) -> dict[str, Any]:
     domains_rows = []
     for dom, rows in sorted(by_domain.items()):
+        weights = np.array([max(int(r["scored_tokens"]), 1) for r in rows], dtype=np.float64)
+        w_sum = float(np.sum(weights))
         domains_rows.append(
             {
                 "domain": dom,
-                "kl_fwd_mean": round(float(np.mean([r["kl_fwd"] for r in rows])), 6),
-                "kl_rev_mean": round(float(np.mean([r["kl_rev"] for r in rows])), 6),
-                "jsd_mean": round(float(np.mean([r["jsd"] for r in rows])), 6),
+                "kl_fwd_mean": round(float(np.sum(weights * [r["kl_fwd"] for r in rows]) / w_sum), 6),
+                "kl_rev_mean": round(float(np.sum(weights * [r["kl_rev"] for r in rows]) / w_sum), 6),
+                "jsd_mean": round(float(np.sum(weights * [r["jsd"] for r in rows]) / w_sum), 6),
                 "kl_fwd_p95": round(float(np.max([r["kl_p95"] for r in rows])), 6),
-                "delta_nll": round(float(np.mean([r["delta_nll"] for r in rows])), 6),
-                "top1_flip_rate": round(float(np.mean([r["top1_flip"] for r in rows])), 4),
-                "top5_flip_rate": round(float(np.mean([r["top5_flip"] for r in rows])), 4),
-                "rank_shift_mean": round(float(np.mean([r["rank_shift"] for r in rows])), 4),
+                "delta_nll": round(float(np.sum(weights * [r["delta_nll"] for r in rows]) / w_sum), 6),
+                "top1_flip_rate": round(float(np.sum(weights * [r["top1_flip"] for r in rows]) / w_sum), 4),
+                "top5_flip_rate": round(float(np.sum(weights * [r["top5_flip"] for r in rows]) / w_sum), 4),
+                "rank_shift_mean": round(float(np.sum(weights * [r["rank_shift"] for r in rows]) / w_sum), 4),
                 "scored_tokens": int(sum(r["scored_tokens"] for r in rows)),
             }
         )

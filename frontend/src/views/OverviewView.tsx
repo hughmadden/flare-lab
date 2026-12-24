@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown, GitCompare, Pin, PinOff, Search, Eye, 
 import type { OverviewResponse, RunSummary, TargetDescriptor, ViewId } from '../types/api';
 import { GateStatusBadge, OverallGateBadge } from '../components/GateBadge';
 import { fmtNum, fmtPct, fmtTimestamp, metricValue, shortId } from '../utils/format';
+import { bestViewForRun } from '../utils/routing';
 
 export interface OverviewViewProps {
   overview: OverviewResponse | null;
@@ -19,16 +20,6 @@ export interface OverviewViewProps {
 }
 
 type SortField = 'created_at' | 'title' | 'campaign' | 'anchor_kl' | 'dspark_tau' | 'decode_c1_code' | 'pass';
-
-function bestViewForRun(run: RunSummary): ViewId {
-  const arts = new Set(run.available_artifacts ?? []);
-  if (arts.has('concurrency_matrix') || arts.has('dspark_depth') || arts.has('release_offload')) return 'serving';
-  if (arts.has('kl_domains') || arts.has('kl_ecdf') || arts.has('calibration_ece')) return 'fidelity';
-  if (arts.has('lora_svd') || arts.has('layer_drift') || arts.has('moe_router_drift')) return 'surgery';
-  if (arts.has('canary_pyramid') || arts.has('tc01_matrix') || arts.has('sniper_bank')) return 'canary';
-  if (arts.has('causal_swap') || arts.has('dla_waterfall') || arts.has('knockout')) return 'causal';
-  return 'fidelity';
-}
 
 export function OverviewView({
   overview,

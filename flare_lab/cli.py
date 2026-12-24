@@ -33,6 +33,7 @@ def _ctx(data_dir: Optional[Path], targets: Optional[Path]) -> tuple[RunLedger, 
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
     port: int = typer.Option(8020, help="Bind port"),
+    root_path: str = typer.Option("", envvar="FLARE_LAB_ROOT_PATH", help="ASGI root_path when behind subpath proxy"),
     data_dir: Optional[Path] = typer.Option(None, help="Ledger & artifact directory"),
     targets: Optional[Path] = typer.Option(None, help="YAML target registry path"),
     frontend_dist: Optional[Path] = typer.Option(None, help="Built frontend dist directory"),
@@ -40,7 +41,7 @@ def serve(
     """Start the FlareLab API + Web Dashboard server."""
     cfg = load_config(data_dir=data_dir, targets_path=targets, frontend_dist_dir=frontend_dist)
     fastapi_app = create_app(cfg)
-    uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+    uvicorn.run(fastapi_app, host=host, port=port, root_path=root_path, log_level="info")
 
 
 @app.command("inspect-lora")
@@ -48,13 +49,19 @@ def cmd_inspect_lora(
     adapter_path: Path = typer.Argument(..., help="Path to LoRA directory or .safetensors"),
     campaign: str = typer.Option("lora-audit", help="Campaign name"),
     adapter_name: Optional[str] = typer.Option(None, help="Display name"),
-    lora_scale: Optional[float] = typer.Option(None, help="Override scale"),
+    lora_scale: float = typer.Option(1.0, help="Runtime multiplier applied on top of adapter alpha/r"),
+    override_scale: Optional[float] = typer.Option(None, help="Replace intrinsic PEFT alpha/r scale completely"),
     model_id: str = typer.Option("DeepSeek-V4.1-Flash-1214", help="Base model identifier"),
     data_dir: Optional[Path] = typer.Option(None),
     save: bool = typer.Option(True, help="Persist run into SQLite ledger"),
 ) -> None:
     """Run instant static SVD, eRank, and ExamReflex norm-budget inspection on a LoRA."""
-    res = inspect_lora_safetensors(adapter_path, adapter_name=adapter_name, override_scale=lora_scale)
+    res = inspect_lora_safetensors(
+        adapter_path,
+        adapter_name=adapter_name,
+        runtime_scale=lora_scale,
+        override_scale=override_scale,
+    )
     if save:
         ledger, _ = _ctx(data_dir, None)
         run = ledger.record_run(
@@ -327,14 +334,18 @@ def cmd_export_report(
     title: str = typer.Option("FlareLab Experiment Report"),
     fmt: str = typer.Option("markdown", help="markdown or html"),
     out: Optional[Path] = typer.Option(None),
+    allow_dirty: bool = typer.Option(False, help="Allow writing output even if leak scanner flags findings"),
     data_dir: Optional[Path] = typer.Option(None),
 ) -> None:
-    """Export sanitized Markdown or HTML report with Headline Quartet and leak scan."""
+    """Export sanitized Markdown or HTML report with Headline Quartet and fail-closed leak scan."""
     ledger, _ = _ctx(data_dir, None)
     runs = [r for rid in run_ids if (r := ledger.get_run(rid)) is not None]
     if not runs:
         raise typer.BadParameter("No matching runs found")
     res = export_report(runs, title=title, fmt=fmt, public_sanitize=True)
+    if not res["leak_check"]["clean"] and not allow_dirty:
+        typer.echo(json.dumps({"error": "Public leak scanner failed", "leak_check": res["leak_check"]}, indent=2), err=True)
+        raise typer.Exit(code=1)
     if out:
         out.write_text(res["content"], encoding="utf-8")
         typer.echo(json.dumps({"written": str(out), "leak_check": res["leak_check"]}, indent=2))

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import struct
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import numpy as np
@@ -212,6 +214,22 @@ class FlareClient:
         )
         return data
 
+    def _decode_framed_binary(self, resp: httpx.Response, path: str) -> dict[str, Any]:
+        ct = resp.headers.get("content-type", "")
+        if "json" in ct:
+            return resp.json()
+        raw = resp.content
+        if len(raw) < 4:
+            raise FlareClientError(500, path, "truncated framed binary response")
+        hdr_len = struct.unpack_from("<I", raw, 0)[0]
+        if 4 + hdr_len > len(raw):
+            raise FlareClientError(500, path, "framed binary header length exceeds payload")
+        header = json.loads(raw[4 : 4 + hdr_len].decode("utf-8"))
+        f32_bytes = raw[4 + hdr_len :]
+        arr = np.frombuffer(f32_bytes, dtype="<f4")
+        header["_raw_f32"] = arr
+        return header
+
     def extract(self, payload: dict[str, Any]) -> dict[str, Any]:
         resp = self._admin_client.request(
             "POST",
@@ -221,26 +239,16 @@ class FlareClient:
         )
         if resp.status_code >= 400:
             raise FlareClientError(resp.status_code, "/admin/observatory/extract", resp.text[:500])
-        ct = resp.headers.get("content-type", "")
-        if "json" in ct:
-            return resp.json()
-        # Framed binary protocol: [u32 header_len LE][UTF-8 JSON header][f32 LE tensor bytes]
-        raw = resp.content
-        if len(raw) < 4:
-            raise FlareClientError(500, "/admin/observatory/extract", "truncated framed binary response")
-        hdr_len = struct.unpack_from("<I", raw, 0)[0]
-        import json
-
-        header = json.loads(raw[4 : 4 + hdr_len].decode("utf-8"))
-        f32_bytes = raw[4 + hdr_len :]
-        arr = np.frombuffer(f32_bytes, dtype="<f4")
-        n_prompts = int(header.get("num_prompts", 1))
-        n_layers = len(header.get("layers") or [])
-        h_dim = int(header.get("hidden_dim", 0))
-        if n_prompts > 0 and n_layers > 0 and h_dim > 0 and arr.size == n_prompts * n_layers * h_dim:
-            header["vectors"] = arr.reshape((n_prompts, n_layers, h_dim))
-        else:
-            header["vectors"] = arr
+        header = self._decode_framed_binary(resp, "/admin/observatory/extract")
+        if "_raw_f32" in header:
+            arr = header.pop("_raw_f32")
+            n_prompts = int(header.get("num_prompts", 1))
+            n_layers = len(header.get("layers") or [])
+            h_dim = int(header.get("hidden_dim", 0))
+            if n_prompts > 0 and n_layers > 0 and h_dim > 0 and arr.size == n_prompts * n_layers * h_dim:
+                header["vectors"] = arr.reshape((n_prompts, n_layers, h_dim))
+            else:
+                header["vectors"] = arr
         return header
 
     def layer_stats(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -250,19 +258,45 @@ class FlareClient:
         return data
 
     def project_logits(self, vectors: list[list[float]], *, top_k: int = 10) -> dict[str, Any]:
-        data, _, _ = self.request_json(
+        resp = self._admin_client.request(
             "POST",
             "/admin/observatory/project_logits",
-            admin=True,
-            payload={"vectors": vectors, "top_k": top_k},
+            json={"vectors": vectors, "top_k": top_k},
+            headers=self._headers(admin=True),
         )
-        return data
+        if resp.status_code >= 400:
+            raise FlareClientError(resp.status_code, "/admin/observatory/project_logits", resp.text[:500])
+        if "json" in resp.headers.get("content-type", ""):
+            return resp.json()
+        # Raw f32 LE [K, vocab_size] binary stream with X-Obs-Count / X-Obs-Vocab headers
+        count = int(resp.headers.get("x-obs-count", len(vectors)))
+        vocab = int(resp.headers.get("x-obs-vocab", 0))
+        arr = np.frombuffer(resp.content, dtype="<f4")
+        if count > 0 and vocab > 0 and arr.size == count * vocab:
+            arr = arr.reshape((count, vocab))
+        return {"count": count, "vocab_size": vocab, "logits": arr}
 
     def patched_forward(self, payload: dict[str, Any]) -> dict[str, Any]:
-        data, _, _ = self.request_json(
-            "POST", "/admin/observatory/patched_forward", admin=True, payload=payload
+        resp = self._admin_client.request(
+            "POST",
+            "/admin/observatory/patched_forward",
+            json=payload,
+            headers=self._headers(admin=True),
         )
-        return data
+        if resp.status_code >= 400:
+            raise FlareClientError(resp.status_code, "/admin/observatory/patched_forward", resp.text[:500])
+        header = self._decode_framed_binary(resp, "/admin/observatory/patched_forward")
+        if "_raw_f32" in header:
+            arr = header.pop("_raw_f32")
+            cap_f32 = int(header.get("captured_f32_count", header.get("f32_count", 0)) or 0)
+            logit_f32 = int(header.get("logits_f32_count", 0) or 0)
+            if cap_f32 > 0:
+                header["captured"] = arr[:cap_f32]
+            if logit_f32 > 0 and cap_f32 + logit_f32 <= arr.size:
+                header["logits"] = arr[cap_f32 : cap_f32 + logit_f32]
+            elif cap_f32 == 0 and arr.size > 0:
+                header["logits"] = arr
+        return header
 
     def knockout_eval(self, payload: dict[str, Any]) -> dict[str, Any]:
         data, _, _ = self.request_json(
@@ -283,8 +317,9 @@ class FlareClient:
         return data
 
     def set_lora_scale(self, name: str, scale: float) -> dict[str, Any]:
+        safe_name = quote(name, safe="")
         data, _, _ = self.request_json(
-            "PATCH", f"/admin/loras/{name}", admin=True, payload={"scale": scale}
+            "PATCH", f"/admin/loras/{safe_name}", admin=True, payload={"scale": scale}
         )
         return data
 
@@ -293,7 +328,8 @@ class FlareClient:
         return data
 
     def get_trace(self, request_id: str) -> dict[str, Any]:
-        data, _, _ = self.request_json("GET", f"/admin/traces/{request_id}", admin=True)
+        safe_id = quote(request_id, safe="")
+        data, _, _ = self.request_json("GET", f"/admin/traces/{safe_id}", admin=True)
         return data
 
     # --- Serving / Telemetry ---

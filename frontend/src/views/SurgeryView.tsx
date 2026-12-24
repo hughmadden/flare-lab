@@ -595,13 +595,17 @@ export function SurgeryView({
               <div className="metric-pill">
                 <span className="metric-pill-label">Anchor KL (Before → After)</span>
                 <span className="metric-pill-val">
-                  {fmtNum(ccf.before_anchor_kl, 4)} → {fmtNum(ccf.after_anchor_kl, 4)}
+                  {ccf.before_anchor_kl === null && ccf.after_anchor_kl === null
+                    ? '—'
+                    : `${fmtNum(ccf.before_anchor_kl, 4)} → ${fmtNum(ccf.after_anchor_kl, 4)}`}
                 </span>
               </div>
               <div className="metric-pill">
                 <span className="metric-pill-label">Target ΔNLL (Before → After)</span>
                 <span className="metric-pill-val">
-                  {fmtSigned(ccf.before_target_delta_nll, 4)} → {fmtSigned(ccf.after_target_delta_nll, 4)}
+                  {ccf.before_target_delta_nll === null && ccf.after_target_delta_nll === null
+                    ? '—'
+                    : `${fmtSigned(ccf.before_target_delta_nll, 4)} → ${fmtSigned(ccf.after_target_delta_nll, 4)}`}
                 </span>
               </div>
               <div className="metric-pill">

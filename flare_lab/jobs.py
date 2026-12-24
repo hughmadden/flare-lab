@@ -1,4 +1,4 @@
-"""Background experiment job manager with SQLite persistence and WebSocket streaming."""
+"""Background experiment job manager with SQLite persistence, path confinement, and WS streaming."""
 
 from __future__ import annotations
 
@@ -9,15 +9,17 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .client import FlareClient
-from .config import LabConfig
+from .config import LabConfig, resolve_confined_path
 from .ledger import RunLedger, now_aedt_iso
 from .runners.calibration_lav import run_decision_calibration
 from .runners.canary_pyramid import run_tier0_canary_loop
 from .runners.causal import run_matched_norm_knockout
 from .runners.fidelity_kl import run_fidelity_kl
 from .runners.ingest import ingest_receipt_file
-from .runners.layer_drift import run_layer_drift
+from .runners.layer_drift import apply_ccf_lora_surgery, run_layer_drift
 from .runners.serving_bench import run_lora_scale_sweep, run_security_probe
 from .runners.weight_audit import inspect_lora_safetensors
 
@@ -45,8 +47,14 @@ class JobManager:
 
     def unsubscribe(self, job_id: str, q: asyncio.Queue[dict[str, Any]]) -> None:
         with self._lock:
-            subs = self._subscribers.get(job_id, [])
-            self._subscribers[job_id] = [(lp, sq) for lp, sq in subs if sq is not q]
+            subs = self._subscribers.get(job_id)
+            if not subs:
+                return
+            remaining = [(lp, sq) for lp, sq in subs if sq is not q]
+            if remaining:
+                self._subscribers[job_id] = remaining
+            else:
+                self._subscribers.pop(job_id, None)
 
     def _emit(
         self,
@@ -98,6 +106,11 @@ class JobManager:
             raise ValueError(f"Unknown target alias '{alias}'. Configured: {sorted(self.config.targets)}")
         return FlareClient(self.config.targets[alias])
 
+    def _resolve_local_file(self, raw_path: Any, label: str) -> Path:
+        if not raw_path:
+            raise ValueError(f"Missing required parameter '{label}'")
+        return resolve_confined_path(str(raw_path), self.config.effective_allowed_dirs())
+
     def _run_job(self, job_id: str, kind: str, params: dict[str, Any]) -> None:
         try:
             self._emit(job_id, level="info", message=f"Starting job '{kind}'", progress=0.05, status="running")
@@ -110,11 +123,13 @@ class JobManager:
             tags = [str(t) for t in (params.get("tags") or [kind])]
 
             if kind == "inspect_lora":
-                adapter_path = Path(str(params["adapter_path"]))
+                adapter_path = self._resolve_local_file(params.get("adapter_path"), "adapter_path")
+                runtime_scale = float(params.get("lora_scale", 1.0) if params.get("lora_scale") is not None else 1.0)
                 res = inspect_lora_safetensors(
                     adapter_path,
                     adapter_name=params.get("adapter_name"),
-                    override_scale=params.get("lora_scale"),
+                    runtime_scale=runtime_scale,
+                    max_file_bytes=self.config.max_local_file_bytes,
                 )
                 run = self.ledger.record_run(
                     campaign=campaign,
@@ -133,16 +148,66 @@ class JobManager:
                         "kind": "lora_static_audit",
                         "adapter_name": res["adapter_name"],
                         "adapter_digest": res["adapter_digest"],
-                        "lora_scale": float(params.get("lora_scale") or 1.0),
+                        "lora_scale": runtime_scale,
                     },
                     summary_metrics=res["summary_metrics"],
                     artifacts=res["artifacts"],
                     tags=tags,
                 )
+            elif kind == "ccf_surgery":
+                adapter_path = self._resolve_local_file(params.get("adapter_path"), "adapter_path")
+                out_raw = params.get("output_path") or str(
+                    self.config.data_dir / "ccf_outputs" / f"{adapter_path.stem}-ccf.safetensors"
+                )
+                output_path = self._resolve_local_file(out_raw, "output_path")
+                lambda_reg = float(params.get("lambda_reg", 0.5))
+                # If caller passes an optional live target with layer_stats covariance, collect it;
+                # otherwise apply isotropic/provided anchor covariance preview cleanly.
+                cov_by_layer: dict[int, np.ndarray] = {}
+                raw_cov = params.get("cov_anchor_by_layer")
+                if isinstance(raw_cov, dict):
+                    for k, mat in raw_cov.items():
+                        cov_by_layer[int(k)] = np.asarray(mat, dtype=np.float64)
+                res = apply_ccf_lora_surgery(
+                    adapter_path,
+                    output_path,
+                    cov_anchor_by_layer=cov_by_layer,
+                    lambda_reg=lambda_reg,
+                    max_file_bytes=self.config.max_local_file_bytes,
+                )
+                run = self.ledger.record_run(
+                    campaign=campaign,
+                    suite="ccf_surgery",
+                    title=title or f"CCF Surgery ({adapter_path.stem})",
+                    target={
+                        "endpoint_alias": "offline",
+                        "hardware_class": "CPU-Offline",
+                        "model_id": str(params.get("model_id") or "DeepSeek-V4.1-Flash-1214"),
+                        "core_id": "ccf-surgery",
+                        "vision_enabled": True,
+                        "reasoning_mode": "n/a",
+                        "reasoning_effort": "n/a",
+                    },
+                    intervention={
+                        "kind": "ccf_surgery",
+                        "adapter_name": adapter_path.stem,
+                        "lora_scale": 1.0,
+                    },
+                    summary_metrics={
+                        "ccf_energy_retained": res["mean_energy_retained"],
+                        "ccf_anchor_var_ratio": res["mean_anchor_variance_ratio"],
+                        "ccf_layers_filtered": len(res["layers_filtered"]),
+                    },
+                    artifacts={"ccf_preview": res["artifact"]},
+                    tags=tags,
+                )
             elif kind == "ingest":
+                receipt_path = self._resolve_local_file(params.get("receipt_path"), "receipt_path")
+                if receipt_path.stat().st_size > 64 * 1024 * 1024:
+                    raise ValueError("Receipt JSON exceeds 64 MiB safety limit")
                 run = ingest_receipt_file(
                     self.ledger,
-                    Path(str(params["receipt_path"])),
+                    receipt_path,
                     campaign=campaign,
                     title=params.get("title"),
                     hardware_class=str(params.get("hardware_class") or "unknown"),
@@ -162,11 +227,23 @@ class JobManager:
                         "reasoning_mode": str(params.get("reasoning_mode") or "thinking"),
                         "reasoning_effort": str(params.get("reasoning_effort") or "high"),
                     }
+                    lora_slot = int(params.get("lora_slot", 0))
+                    lora_scale = float(params.get("lora_scale", 1.0) if params.get("lora_scale") is not None else 1.0)
+                    adapter_name = str(params.get("adapter_name") or f"slot-{lora_slot}")
+
                     if kind == "kl_eval":
+                        base_arm = dict(
+                            params.get("baseline_arm")
+                            or {"model": target_meta["model_id"], "lora_slot": lora_slot, "lora_scale": 0.0}
+                        )
+                        cand_arm = dict(
+                            params.get("candidate_arm")
+                            or {"model": target_meta["model_id"], "lora_slot": lora_slot, "lora_scale": lora_scale}
+                        )
                         res = run_fidelity_kl(
                             client,
-                            baseline_arm=dict(params.get("baseline_arm") or {"lora_scale": 0.0}),
-                            candidate_arm=dict(params.get("candidate_arm") or {"lora_scale": 1.0}),
+                            baseline_arm=base_arm,
+                            candidate_arm=cand_arm,
                             max_tokens=int(params.get("max_tokens", 24)),
                             progress_cb=progress_cb,
                         )
@@ -175,7 +252,14 @@ class JobManager:
                             suite="fidelity_kl",
                             title=title,
                             target=target_meta,
-                            intervention=dict(params.get("intervention") or {"kind": "lora_overlay", "lora_scale": 1.0}),
+                            intervention=dict(
+                                params.get("intervention")
+                                or {
+                                    "kind": "lora_overlay",
+                                    "adapter_name": adapter_name,
+                                    "lora_scale": lora_scale,
+                                }
+                            ),
                             corpus=res["corpus"],
                             summary_metrics=res["summary_metrics"],
                             artifacts=res["artifacts"],
@@ -185,7 +269,7 @@ class JobManager:
                         res = run_lora_scale_sweep(
                             client,
                             adapter_name=params.get("adapter_name"),
-                            lora_slot=int(params.get("lora_slot", 0)),
+                            lora_slot=lora_slot,
                             scales=params.get("scales"),
                             baseline_model=target_meta["model_id"],
                             cases_limit=int(params.get("cases_limit", 4)),
@@ -198,18 +282,24 @@ class JobManager:
                             target=target_meta,
                             intervention={
                                 "kind": "lora_scale_sweep",
-                                "adapter_name": str(params.get("adapter_name") or "slot-0"),
-                                "lora_scale": 1.0,
+                                "adapter_name": adapter_name,
+                                "lora_scale": lora_scale,
                             },
                             summary_metrics=res["summary_metrics"],
                             artifacts=res["artifacts"],
                             tags=tags,
                         )
                     elif kind == "layer_drift":
+                        base_arm = dict(
+                            params.get("baseline_arm") or {"lora_slot": lora_slot, "lora_scale": 0.0}
+                        )
+                        cand_arm = dict(
+                            params.get("candidate_arm") or {"lora_slot": lora_slot, "lora_scale": lora_scale}
+                        )
                         res = run_layer_drift(
                             client,
-                            baseline_arm=dict(params.get("baseline_arm") or {"lora_scale": 0.0}),
-                            candidate_arm=dict(params.get("candidate_arm") or {"lora_scale": 1.0}),
+                            baseline_arm=base_arm,
+                            candidate_arm=cand_arm,
                             anchor_prompts=list(
                                 params.get("anchor_prompts")
                                 or ["Summarize the Peace of Westphalia in two sentences."]
@@ -226,7 +316,14 @@ class JobManager:
                             suite="layer_drift",
                             title=title,
                             target=target_meta,
-                            intervention=dict(params.get("intervention") or {"kind": "lora_overlay", "lora_scale": 1.0}),
+                            intervention=dict(
+                                params.get("intervention")
+                                or {
+                                    "kind": "lora_overlay",
+                                    "adapter_name": adapter_name,
+                                    "lora_scale": lora_scale,
+                                }
+                            ),
                             summary_metrics=res["summary_metrics"],
                             artifacts=res["artifacts"],
                             tags=tags,
@@ -266,11 +363,22 @@ class JobManager:
                             tags=tags,
                         )
                     elif kind == "knockout":
+                        prompt_str = str(
+                            params.get("prompt")
+                            or "Solve step by step: what is 7^2026 mod 100?"
+                        )
+                        layer_idx = int(params.get("layer", 20))
+                        hidden_dim = int(probe.get("hidden_size") or 5120)
+                        raw_dir = params.get("direction")
+                        if raw_dir:
+                            direction = [float(x) for x in raw_dir]
+                        else:
+                            direction = [1.0] + [0.0] * max(hidden_dim - 1, 0)
                         res = run_matched_norm_knockout(
                             client,
-                            prompt=str(params["prompt"]),
-                            layer=int(params["layer"]),
-                            direction=list(params["direction"]),
+                            prompt=prompt_str,
+                            layer=layer_idx,
+                            direction=direction,
                             target_name=str(params.get("target_name") or "direction"),
                             n_random=int(params.get("n_random", 8)),
                             seed=int(params.get("seed", 42)),
@@ -310,14 +418,23 @@ class JobManager:
                 status="completed",
                 run_id=run["run_id"],
             )
+        except PermissionError as exc:
+            self._emit(
+                job_id,
+                level="error",
+                message="Access denied: path outside allowed directories",
+                progress=1.0,
+                status="failed",
+                error=str(exc),
+            )
         except Exception as exc:
             self._emit(
                 job_id,
                 level="error",
-                message=f"Job failed: {exc}",
+                message=f"Job failed: {type(exc).__name__}",
                 progress=1.0,
                 status="failed",
-                error=str(exc),
+                error=f"{type(exc).__name__}: {str(exc)[:240]}",
             )
         finally:
             with self._lock:

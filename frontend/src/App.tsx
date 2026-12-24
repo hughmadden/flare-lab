@@ -39,6 +39,7 @@ import { CausalView } from './views/CausalView';
 import { ServingView } from './views/ServingView';
 import { LauncherView } from './views/LauncherView';
 import { shortId } from './utils/format';
+import { bestViewForRun } from './utils/routing';
 
 const NAV_ITEMS: { id: ViewId; label: string; section: string; icon: typeof LayoutGrid }[] = [
   { id: 'overview', label: 'Overview & Run Matrix', section: 'Ledger', icon: LayoutGrid },
@@ -215,6 +216,30 @@ export function App() {
   const handleSwapCompare = useCallback(() => {
     setComparePair(([a, b]) => [b, a]);
   }, []);
+
+  const handleInspectOutputRun = useCallback(
+    async (runId: string) => {
+      const existing = runs.find((r) => r.run_id === runId);
+      if (existing) {
+        handleSelectRun(runId, bestViewForRun(existing));
+        return;
+      }
+      setSelectedRunId(runId);
+      try {
+        const detail = await getRun(runId);
+        setRunDetail(detail);
+        navigate(
+          bestViewForRun({
+            available_artifacts: detail.available_artifacts ?? Object.keys(detail.artifacts ?? {}),
+            suite: detail.suite,
+          }),
+        );
+      } catch {
+        navigate('overview');
+      }
+    },
+    [runs, handleSelectRun, navigate],
+  );
 
   const handleLaunchJobKind = useCallback(
     (kind: JobKind) => {
@@ -443,7 +468,7 @@ export function App() {
               runs={runs}
               initialJobKind={launcherJobKind}
               onRefreshLedger={() => void loadLedger()}
-              onInspectRun={(id) => handleSelectRun(id, 'fidelity')}
+              onInspectRun={(id) => void handleInspectOutputRun(id)}
             />
           )}
         </main>

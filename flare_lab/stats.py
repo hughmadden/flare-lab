@@ -28,34 +28,54 @@ def union_support_divergences(
     ref_top: dict[str, float],
     cand_top: dict[str, float],
 ) -> tuple[float, float, float]:
-    """Compute (kl_fwd, kl_rev, jsd) in nats over union(ref_top, cand_top).
+    """Compute (kl_fwd, kl_rev, jsd) in nats over union(ref_top, cand_top) + residual tail mass.
 
-    Uses a dynamic tail floor `min(min(ref), min(cand)) - 1.0` strictly below all
-    observed top-K logprobs so both distributions share identical finite support and
-    satisfy exact Gibbs non-negativity (`KL >= 0`, `KL == 0` iff identical).
+    Treats input logprobs as true full-vocabulary log-probabilities (consistent with
+    `truncated_shannon_entropy`). Preserves observed top-K probabilities, bounds mass
+    assigned to keys observed in only one distribution within the remaining tail budget
+    `R = max(0, 1 - sum(exp(top_k)))`, and places unallocated mass in an explicit
+    `__tail__` bucket so entropy collapse is never masked by renormalization.
+    Satisfies exact Gibbs non-negativity (`KL >= 0`, `KL == 0` iff identical) and
+    symmetric JSD (`0 <= JSD <= ln(2)`).
     """
     if not ref_top or not cand_top:
         return (float("nan"), float("nan"), float("nan"))
 
-    keys = list(set(ref_top) | set(cand_top))
-    min_obs = min(min(ref_top.values()), min(cand_top.values()))
-    floor = min_obs - 1.0
+    keys = sorted(set(ref_top) | set(cand_top))
 
-    r_raw = np.array([ref_top.get(k, floor) for k in keys], dtype=np.float64)
-    c_raw = np.array([cand_top.get(k, floor) for k in keys], dtype=np.float64)
+    def _build_dist(top: dict[str, float]) -> np.ndarray:
+        obs = {k: math.exp(min(float(v), 0.0)) for k, v in top.items()}
+        obs_sum = sum(obs.values())
+        if obs_sum > 1.0:
+            obs = {k: v / obs_sum for k, v in obs.items()}
+            obs_sum = 1.0
+        rem = max(0.0, 1.0 - obs_sum)
+        min_obs_p = min(obs.values()) if obs else 1e-12
+        n_miss = sum(1 for k in keys if k not in obs)
+        if n_miss > 0 and rem > 0.0:
+            p_miss = min(min_obs_p * math.exp(-1.0), rem / (n_miss + 1))
+        else:
+            p_miss = 0.0
+        tail_mass = max(0.0, rem - n_miss * p_miss)
+        vec = np.array([obs.get(k, p_miss) for k in keys] + [tail_mass], dtype=np.float64)
+        # Apply minimal numerical floor strictly on zero entries so KL is finite when supports differ
+        eps = 1e-15
+        vec = np.maximum(vec, eps)
+        vec /= float(np.sum(vec))
+        return vec
 
-    r_log = r_raw - _logsumexp(r_raw)
-    c_log = c_raw - _logsumexp(c_raw)
-    p = np.exp(r_log)
-    q = np.exp(c_log)
+    p = _build_dist(ref_top)
+    q = _build_dist(cand_top)
+    log_p = np.log(p)
+    log_q = np.log(q)
 
-    kl_fwd = float(max(0.0, np.sum(p * (r_log - c_log))))
-    kl_rev = float(max(0.0, np.sum(q * (c_log - r_log))))
+    kl_fwd = float(max(0.0, np.sum(p * (log_p - log_q))))
+    kl_rev = float(max(0.0, np.sum(q * (log_q - log_p))))
 
     m = 0.5 * (p + q)
-    m_log = np.log(np.maximum(m, 1e-300))
+    log_m = np.log(m)
     jsd = float(
-        max(0.0, 0.5 * np.sum(p * (r_log - m_log)) + 0.5 * np.sum(q * (c_log - m_log)))
+        max(0.0, 0.5 * np.sum(p * (log_p - log_m)) + 0.5 * np.sum(q * (log_q - log_m)))
     )
     return (kl_fwd, kl_rev, jsd)
 

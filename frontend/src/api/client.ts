@@ -34,9 +34,17 @@ export class ApiError extends Error {
   }
 }
 
+function resolveAppBaseUrl(): string {
+  const base = new URL(document.baseURI);
+  if (!base.pathname.endsWith('/') && !base.pathname.toLowerCase().endsWith('.html')) {
+    base.pathname = `${base.pathname}/`;
+  }
+  return base.toString();
+}
+
 export function buildApiUrl(relativePath: string, query?: Record<string, string | number | undefined>): string {
   const normalized = relativePath.replace(/^\/+/, '');
-  const url = new URL(normalized, document.baseURI);
+  const url = new URL(normalized, resolveAppBaseUrl());
   if (query) {
     for (const [k, v] of Object.entries(query)) {
       if (v !== undefined && v !== '') {
@@ -49,7 +57,7 @@ export function buildApiUrl(relativePath: string, query?: Record<string, string 
 
 export function buildWsUrl(relativePath: string): string {
   const normalized = relativePath.replace(/^\/+/, '');
-  const url = new URL(normalized, document.baseURI);
+  const url = new URL(normalized, resolveAppBaseUrl());
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return url.toString();
 }
@@ -176,9 +184,20 @@ export interface JobStreamHandlers {
  */
 export function subscribeJobStream(jobId: string, handlers: JobStreamHandlers): () => void {
   let disposed = false;
+  let terminal = false;
+  let completedNotified = false;
   let ws: WebSocket | null = null;
   let pollTimer: number | null = null;
   let seenCount = 0;
+
+  const isTerminalStatus = (status: string | undefined): boolean =>
+    status === 'completed' || status === 'succeeded' || status === 'failed';
+
+  const notifyComplete = (runId: string | null) => {
+    if (completedNotified) return;
+    completedNotified = true;
+    handlers.onComplete?.(runId);
+  };
 
   const stopPolling = () => {
     if (pollTimer !== null) {
@@ -188,22 +207,23 @@ export function subscribeJobStream(jobId: string, handlers: JobStreamHandlers): 
   };
 
   const startPolling = () => {
-    if (disposed || pollTimer !== null) return;
+    if (disposed || terminal || pollTimer !== null) return;
     handlers.onStatus?.('polling');
     const tick = async () => {
-      if (disposed) return;
+      if (disposed || terminal) return;
       try {
         const job = await getJob(jobId);
-        if (disposed) return;
+        if (disposed || terminal) return;
         const logs = job.logs ?? [];
         for (let i = seenCount; i < logs.length; i += 1) {
           handlers.onLog(logs[i]);
         }
         seenCount = Math.max(seenCount, logs.length);
-        if (job.status === 'completed' || job.status === 'succeeded' || job.status === 'failed') {
+        if (isTerminalStatus(job.status)) {
+          terminal = true;
           stopPolling();
           handlers.onStatus?.('closed');
-          handlers.onComplete?.(job.run_id ?? null);
+          notifyComplete(job.run_id ?? null);
         }
       } catch {
         // Keep polling on transient error until cancelled
@@ -218,40 +238,36 @@ export function subscribeJobStream(jobId: string, handlers: JobStreamHandlers): 
   try {
     ws = new WebSocket(buildWsUrl(`api/v1/jobs/${encodeURIComponent(jobId)}/stream`));
     ws.onopen = () => {
-      if (!disposed) handlers.onStatus?.('connected');
+      if (!disposed && !terminal) handlers.onStatus?.('connected');
     };
     ws.onmessage = (ev) => {
-      if (disposed) return;
+      if (disposed || terminal) return;
       try {
         const payload = JSON.parse(String(ev.data)) as JobLogLine & { status?: string };
         if (payload.level === 'keepalive') return;
         seenCount += 1;
         handlers.onLog(payload);
-        if (payload.run_id) {
-          handlers.onComplete?.(payload.run_id);
-        }
-        if (
-          payload.status === 'completed' ||
-          payload.status === 'succeeded' ||
-          payload.status === 'failed'
-        ) {
+        if (isTerminalStatus(payload.status)) {
+          terminal = true;
+          stopPolling();
           handlers.onStatus?.('closed');
-          handlers.onComplete?.(payload.run_id ?? null);
+          notifyComplete(payload.run_id ?? null);
+          if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+            ws.close();
+          }
         }
       } catch {
         // Ignore non-JSON keepalive frames
       }
     };
     ws.onerror = () => {
-      if (!disposed) {
-        ws?.close();
-        startPolling();
-      }
+      if (disposed || terminal) return;
+      ws?.close();
+      startPolling();
     };
     ws.onclose = () => {
-      if (!disposed) {
-        startPolling();
-      }
+      if (disposed || terminal) return;
+      startPolling();
     };
   } catch {
     startPolling();

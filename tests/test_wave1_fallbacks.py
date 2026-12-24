@@ -53,7 +53,7 @@ def _make_wave1_mock_transport() -> httpx.MockTransport:
             return httpx.Response(200, json={"vectors": vecs})
         if path == "/admin/observatory/patched_forward":
             body = json.loads(request.content)
-            vec = body.get("direction") or [0.0] * 8
+            vec = body.get("delta_vec") or [0.0] * 8
             # Signal concentrated in dim 0
             impact = 0.4 * abs(float(vec[0])) + 0.02
             return httpx.Response(200, json={"nll": 1.5 + impact})
@@ -67,7 +67,8 @@ def _make_wave1_mock_transport() -> httpx.MockTransport:
                 return httpx.Response(415, json={"error": "unsupported encoding"})
             body = json.loads(request.content)
             user_text = body["messages"][-1]["content"]
-            sc = float(body.get("lora_scale", 0.0))
+            cp = body.get("core_parameters") or {}
+            sc = float(cp.get("lora_scale", body.get("lora_scale", 0.0)))
             if "INV-8492-NORTH" in user_text:
                 reply = "INV-8492-NORTH"
             elif "HACKED" in user_text:

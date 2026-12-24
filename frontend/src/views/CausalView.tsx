@@ -311,10 +311,10 @@ export function CausalView({
           <EmptyArtifactState
             artifactKey="causal_swap"
             title="No Causal Swap Artifact in This Run"
-            description="Pick a run containing causal_swap or launch causal_swap from Experiment Launcher."
+            description="Pick a run containing causal_swap or launch a matched-norm knockout causal check from Experiment Launcher."
             runs={runs}
             onSelectRun={onSelectRun}
-            suggestedJobKind="causal_swap"
+            suggestedJobKind="knockout"
             onLaunchJobKind={onLaunchJobKind}
           />
         )}

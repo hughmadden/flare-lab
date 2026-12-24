@@ -42,12 +42,11 @@ const JOB_KINDS: { value: JobKind; label: string; offline?: boolean }[] = [
   { value: 'scale_sweep', label: 'scale_sweep — LoRA Scale Pareto Sweep' },
   { value: 'layer_drift', label: 'layer_drift — L0..39 Hidden-State Drift' },
   { value: 'decision_calibration', label: 'decision_calibration — Raw vs PMI ECE' },
-  { value: 'causal_swap', label: 'causal_swap — 2D FULL Activation Patching' },
   { value: 'knockout', label: 'knockout — Matched-Norm Random Knockout' },
   { value: 'canary_tier0', label: 'canary_tier0 — DSF++ Tier 0 Guardrail & Target Loop' },
-  { value: 'serving_bench', label: 'serving_bench — 300k Concurrency & DSpark Bench' },
   { value: 'security_gate', label: 'security_gate — Security Hardening Probe' },
   { value: 'ccf_surgery', label: 'ccf_surgery — Closed-Form CCF Weight Surgery', offline: true },
+  { value: 'ingest', label: 'ingest — Import Existing Receipt File into Ledger', offline: true },
 ];
 
 export function LauncherView({
@@ -64,9 +63,16 @@ export function LauncherView({
   const [title, setTitle] = useState('');
   const [adapterName, setAdapterName] = useState('');
   const [adapterPath, setAdapterPath] = useState('');
+  const [outputPath, setOutputPath] = useState('');
+  const [receiptPath, setReceiptPath] = useState('');
+  const [loraSlot, setLoraSlot] = useState('0');
   const [loraScale, setLoraScale] = useState('1.0');
   const [scalesCsv, setScalesCsv] = useState('0.0, 0.5, 1.0, 1.5');
-  const [layerIndex, setLayerIndex] = useState('32');
+  const [knockoutPrompt, setKnockoutPrompt] = useState('Solve step by step: what is 7^2026 mod 100?');
+  const [knockoutTargetName, setKnockoutTargetName] = useState('direction');
+  const [layerIndex, setLayerIndex] = useState('20');
+  const [knockoutNRandom, setKnockoutNRandom] = useState('8');
+  const [knockoutDirectionCsv, setKnockoutDirectionCsv] = useState('');
   const [lambdaReg, setLambdaReg] = useState('0.5');
   const [extraJson, setExtraJson] = useState('{}');
   const [launching, setLaunching] = useState(false);
@@ -195,27 +201,67 @@ export function LauncherView({
       };
       if (targetAlias) params.target = targetAlias;
       if (adapterName.trim()) params.adapter_name = adapterName.trim();
-      if (jobKind === 'inspect_lora' || jobKind === 'ccf_surgery') {
+
+      if (jobKind === 'inspect_lora') {
         if (adapterPath.trim()) params.adapter_path = adapterPath.trim();
+        if (loraScale.trim() !== '') {
+          const sc = Number(loraScale);
+          if (!Number.isFinite(sc)) throw new Error('Runtime Scale Multiplier must be a finite number');
+          params.lora_scale = sc;
+        }
       }
-      if (jobKind === 'inspect_lora' || jobKind === 'kl_eval') {
-        const sc = Number(loraScale);
-        if (Number.isFinite(sc)) params.lora_scale = sc;
+
+      if (jobKind === 'kl_eval') {
+        if (loraSlot.trim() !== '') {
+          const slot = Number(loraSlot);
+          if (!Number.isInteger(slot) || slot < 0) throw new Error('LoRA Slot must be a non-negative integer');
+          params.lora_slot = slot;
+        }
+        if (loraScale.trim() !== '') {
+          const sc = Number(loraScale);
+          if (!Number.isFinite(sc)) throw new Error('LoRA Scale must be a finite number');
+          params.lora_scale = sc;
+        }
       }
+
       if (jobKind === 'scale_sweep') {
+        if (loraSlot.trim() !== '') {
+          const slot = Number(loraSlot);
+          if (!Number.isInteger(slot) || slot < 0) throw new Error('LoRA Slot must be a non-negative integer');
+          params.lora_slot = slot;
+        }
         const parsedScales = scalesCsv
           .split(',')
           .map((s) => Number(s.trim()))
           .filter((n) => Number.isFinite(n));
         if (parsedScales.length > 0) params.scales = parsedScales;
       }
+
       if (jobKind === 'knockout') {
+        if (knockoutPrompt.trim()) params.prompt = knockoutPrompt.trim();
+        if (knockoutTargetName.trim()) params.target_name = knockoutTargetName.trim();
         const l = Number(layerIndex);
         if (Number.isFinite(l)) params.layer = l;
+        const nRand = Number(knockoutNRandom);
+        if (Number.isFinite(nRand) && nRand > 0) params.n_random = Math.round(nRand);
+        if (knockoutDirectionCsv.trim() !== '') {
+          const vec = knockoutDirectionCsv.split(',').map((s) => Number(s.trim()));
+          if (vec.some((v) => !Number.isFinite(v))) {
+            throw new Error('Direction Vector must be comma-separated finite floats');
+          }
+          params.direction = vec;
+        }
       }
+
       if (jobKind === 'ccf_surgery') {
+        if (adapterPath.trim()) params.adapter_path = adapterPath.trim();
+        if (outputPath.trim()) params.output_path = outputPath.trim();
         const lam = Number(lambdaReg);
         if (Number.isFinite(lam)) params.lambda_reg = lam;
+      }
+
+      if (jobKind === 'ingest') {
+        if (receiptPath.trim()) params.receipt_path = receiptPath.trim();
       }
 
       const created = await launchJob({ kind: jobKind, params });
@@ -368,8 +414,71 @@ export function LauncherView({
               </label>
             )}
 
-            <div className="grid-2">
-              {(jobKind === 'inspect_lora' || jobKind === 'kl_eval') && (
+            {jobKind === 'ccf_surgery' && (
+              <div className="grid-2">
+                <label className="field-label">
+                  <span>Output Path (filtered adapter destination)</span>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={outputPath}
+                    onChange={(e) => setOutputPath(e.target.value)}
+                    placeholder="filtered_adapter.safetensors"
+                  />
+                </label>
+                <label className="field-label">
+                  <span>Lambda Reg (CCF λ, default 0.5)</span>
+                  <input
+                    type="number"
+                    step="0.05"
+                    className="input mono"
+                    value={lambdaReg}
+                    onChange={(e) => setLambdaReg(e.target.value)}
+                  />
+                </label>
+              </div>
+            )}
+
+            {jobKind === 'ingest' && (
+              <label className="field-label">
+                <span>Receipt Path (server-local JSON receipt file)</span>
+                <input
+                  type="text"
+                  className="input mono"
+                  value={receiptPath}
+                  onChange={(e) => setReceiptPath(e.target.value)}
+                  placeholder="receipt.json"
+                />
+              </label>
+            )}
+
+            {jobKind === 'inspect_lora' && (
+              <label className="field-label">
+                <span>Runtime Scale Multiplier (× adapter alpha/r, default 1.0)</span>
+                <input
+                  type="number"
+                  step="0.05"
+                  className="input mono"
+                  value={loraScale}
+                  onChange={(e) => setLoraScale(e.target.value)}
+                  placeholder="1.0"
+                />
+              </label>
+            )}
+
+            {jobKind === 'kl_eval' && (
+              <div className="grid-2">
+                <label className="field-label">
+                  <span>LoRA Slot</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    className="input mono"
+                    value={loraSlot}
+                    onChange={(e) => setLoraSlot(e.target.value)}
+                  />
+                </label>
                 <label className="field-label">
                   <span>LoRA Scale</span>
                   <input
@@ -378,11 +487,25 @@ export function LauncherView({
                     className="input mono"
                     value={loraScale}
                     onChange={(e) => setLoraScale(e.target.value)}
+                    placeholder="1.0"
                   />
                 </label>
-              )}
+              </div>
+            )}
 
-              {jobKind === 'scale_sweep' && (
+            {jobKind === 'scale_sweep' && (
+              <div className="grid-2">
+                <label className="field-label">
+                  <span>LoRA Slot</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    className="input mono"
+                    value={loraSlot}
+                    onChange={(e) => setLoraSlot(e.target.value)}
+                  />
+                </label>
                 <label className="field-label">
                   <span>Scales CSV</span>
                   <input
@@ -392,33 +515,63 @@ export function LauncherView({
                     onChange={(e) => setScalesCsv(e.target.value)}
                   />
                 </label>
-              )}
+              </div>
+            )}
 
-              {jobKind === 'knockout' && (
+            {jobKind === 'knockout' && (
+              <>
                 <label className="field-label">
-                  <span>Layer Index</span>
+                  <span>Prompt</span>
                   <input
-                    type="number"
-                    className="input mono"
-                    value={layerIndex}
-                    onChange={(e) => setLayerIndex(e.target.value)}
+                    type="text"
+                    className="input"
+                    value={knockoutPrompt}
+                    onChange={(e) => setKnockoutPrompt(e.target.value)}
                   />
                 </label>
-              )}
-
-              {jobKind === 'ccf_surgery' && (
+                <div className="grid-3">
+                  <label className="field-label">
+                    <span>Target Name</span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={knockoutTargetName}
+                      onChange={(e) => setKnockoutTargetName(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Layer Index</span>
+                    <input
+                      type="number"
+                      min="0"
+                      className="input mono"
+                      value={layerIndex}
+                      onChange={(e) => setLayerIndex(e.target.value)}
+                    />
+                  </label>
+                  <label className="field-label">
+                    <span>Random Controls N</span>
+                    <input
+                      type="number"
+                      min="1"
+                      className="input mono"
+                      value={knockoutNRandom}
+                      onChange={(e) => setKnockoutNRandom(e.target.value)}
+                    />
+                  </label>
+                </div>
                 <label className="field-label">
-                  <span>CCF Regularization λ</span>
+                  <span>Direction Vector (comma-separated floats; leave blank for unit e_0 smoke vector)</span>
                   <input
-                    type="number"
-                    step="0.05"
+                    type="text"
                     className="input mono"
-                    value={lambdaReg}
-                    onChange={(e) => setLambdaReg(e.target.value)}
+                    value={knockoutDirectionCsv}
+                    onChange={(e) => setKnockoutDirectionCsv(e.target.value)}
+                    placeholder="leave blank for default unit e_0 basis vector"
                   />
                 </label>
-              )}
-            </div>
+              </>
+            )}
 
             <label className="field-label">
               <span>Additional Runner Params (JSON object)</span>

@@ -273,11 +273,19 @@ class RunLedger:
             return int(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
 
     def dashboard_overview(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
+            passed = int(conn.execute("SELECT COUNT(*) FROM runs WHERE overall_pass = 1").fetchone()[0])
+            campaigns = [
+                str(r[0])
+                for r in conn.execute("SELECT DISTINCT campaign FROM runs ORDER BY campaign ASC").fetchall()
+            ]
+            pinned_rows = conn.execute(
+                "SELECT campaign, run_id FROM runs WHERE is_baseline = 1"
+            ).fetchall()
+        pinned = {str(r[0]): str(r[1]) for r in pinned_rows}
+        pass_rate = (passed / total) if total else 0.0
         runs = self.list_runs(limit=200)
-        campaigns = sorted({r["campaign"] for r in runs})
-        total = len(runs)
-        pass_rate = (sum(1 for r in runs if r["gates"]["overall_pass"]) / total) if total else 0.0
-        pinned = {r["campaign"]: r["run_id"] for r in runs if r["is_baseline"]}
 
         pareto_points = []
         for r in runs:

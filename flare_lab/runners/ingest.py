@@ -280,10 +280,10 @@ def _ingest_sm89_silicon_summary(
     summary_metrics: dict[str, Any] = {
         "cjk_count": sum(r["cjk_count"] for r in rows),
         "loop_count": 0,
-        "live_gpu_kv_tokens": 4288896,
-        "host_ram_kv_gib": 113.61,
-        "nvme_kv_gib": 64.0,
     }
+    for k in ("live_gpu_kv_tokens", "host_ram_kv_gib", "nvme_kv_gib"):
+        if raw.get(k) is not None:
+            summary_metrics[k] = raw[k]
     artifacts: dict[str, Any] = {}
     if rows:
         artifacts["concurrency_matrix"] = {"rows": rows}
@@ -367,12 +367,16 @@ def _ingest_sm89_silicon_summary(
             "endpoint_alias": "imported",
             "hardware_class": hardware_class,
             "model_id": model_id,
-            "core_id": "examreflex-lora-k8-sm89-tp8",
+            "core_id": str(raw.get("core_id") or ""),
             "vision_enabled": True,
             "reasoning_mode": "thinking",
             "reasoning_effort": "high",
         },
-        intervention={"kind": "lora_overlay", "adapter_name": "TinyERC3-r32", "lora_scale": 1.0},
+        intervention={
+            "kind": "lora_overlay",
+            "adapter_name": str(raw.get("adapter_name") or "imported-lora"),
+            "lora_scale": 1.0,
+        },
         summary_metrics=summary_metrics,
         artifacts=artifacts,
         tags=list(tags or ["sm89", "tinyerc3", "serving", "silicon"]),
@@ -428,9 +432,10 @@ def _ingest_warm_agentic_variants(
     summary_metrics: dict[str, Any] = {
         "cjk_count": sum(r["cjk_count"] for r in rows),
         "loop_count": 0,
-        "live_gpu_kv_tokens": 17930000,
-        "nvme_kv_gib": 192.0,
     }
+    for k in ("live_gpu_kv_tokens", "host_ram_kv_gib", "nvme_kv_gib"):
+        if raw.get(k) is not None:
+            summary_metrics[k] = raw[k]
     for r in rows:
         if r["variant"] in ("ultra", "tinyerc3") and r["delta_tokens"] > 0:
             if r["domain"] == "code" and r["concurrency"] == 1 and r["decode_med_req_tps"]:
@@ -452,12 +457,16 @@ def _ingest_warm_agentic_variants(
             "endpoint_alias": "imported",
             "hardware_class": hardware_class,
             "model_id": model_id,
-            "core_id": "gb10-tp4-202612231607",
+            "core_id": str(raw.get("core_id") or ""),
             "vision_enabled": True,
             "reasoning_mode": str(raw.get("reasoning_mode", "thinking")),
             "reasoning_effort": str(raw.get("reasoning_effort", "high")),
         },
-        intervention={"kind": "lora_overlay", "adapter_name": "TinyERC3-r32", "lora_scale": 1.0},
+        intervention={
+            "kind": "lora_overlay",
+            "adapter_name": str(raw.get("adapter_name") or "imported-lora"),
+            "lora_scale": 1.0,
+        },
         summary_metrics=summary_metrics,
         artifacts={"concurrency_matrix": {"rows": rows}},
         tags=list(tags or ["sm121", "warm-300k", "tinyerc3", "silicon"]),
@@ -501,12 +510,16 @@ def _ingest_cold_restart_sm121(
             "endpoint_alias": "imported",
             "hardware_class": hardware_class,
             "model_id": model_id,
-            "core_id": "gb10-tp4-202612231607",
+            "core_id": str(raw.get("core_id") or ""),
             "vision_enabled": True,
             "reasoning_mode": "thinking",
             "reasoning_effort": "high",
         },
-        intervention={"kind": "nvme_cold_restart", "adapter_name": "TinyERC3-slot0-to-1", "lora_scale": 1.0},
+        intervention={
+            "kind": "nvme_cold_restart",
+            "adapter_name": str(raw.get("adapter_name") or "nvme-cold-restart"),
+            "lora_scale": 1.0,
+        },
         summary_metrics={
             "cold_restart_ttft_ms": nvme_rows[0]["ttft_ms"] if nvme_rows else 0.0,
             "cjk_count": 0,

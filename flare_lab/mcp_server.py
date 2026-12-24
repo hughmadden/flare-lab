@@ -155,7 +155,7 @@ def _dispatch_tool(
         return inspect_lora_safetensors(
             Path(str(args["adapter_path"])),
             adapter_name=args.get("adapter_name"),
-            override_scale=args.get("lora_scale"),
+            runtime_scale=float(args["lora_scale"]) if args.get("lora_scale") is not None else 1.0,
         )
     if name == "flare_lab_probe_target":
         alias = str(args["alias"])

@@ -40,6 +40,10 @@ class GatePolicy:
 DEFAULT_POLICY = GatePolicy()
 
 
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def _check(
     name: str,
     status: str,
@@ -83,7 +87,7 @@ def evaluate_gates(
     kl_fwd = summary_metrics.get("anchor_kl_fwd_mean")
     if kl_fwd is None:
         kl_fwd = summary_metrics.get("first_token_mean_kl")
-    if isinstance(kl_fwd, (int, float)):
+    if _is_num(kl_fwd):
         checks.append(
             _check(
                 "anchor_kl_fwd",
@@ -97,7 +101,7 @@ def evaluate_gates(
 
     # 3. CJK / repetition loop hygiene
     cjk = summary_metrics.get("cjk_count")
-    if isinstance(cjk, (int, float)):
+    if _is_num(cjk):
         checks.append(
             _check(
                 "cjk_hygiene",
@@ -108,7 +112,7 @@ def evaluate_gates(
             )
         )
     loops = summary_metrics.get("loop_count")
-    if isinstance(loops, (int, float)):
+    if _is_num(loops):
         checks.append(
             _check(
                 "loop_hygiene",
@@ -121,7 +125,7 @@ def evaluate_gates(
 
     # 4. Static LoRA saturation norm budget (ExamReflex ||BA||_F <= 0.28)
     lora_svd = artifacts.get("lora_svd")
-    if isinstance(lora_svd, dict) and isinstance(lora_svd.get("max_ba_frobenius"), (int, float)):
+    if isinstance(lora_svd, dict) and _is_num(lora_svd.get("max_ba_frobenius")):
         max_ba = float(lora_svd["max_ba_frobenius"])
         checks.append(
             _check(
@@ -136,7 +140,7 @@ def evaluate_gates(
 
     # 5. Localized-retune contamination & length drift
     contam = summary_metrics.get("contamination_rate")
-    if isinstance(contam, (int, float)):
+    if _is_num(contam):
         checks.append(
             _check(
                 "boundary_contamination",
@@ -147,7 +151,7 @@ def evaluate_gates(
             )
         )
     len_drift = summary_metrics.get("length_drift_pct")
-    if isinstance(len_drift, (int, float)):
+    if _is_num(len_drift):
         checks.append(
             _check(
                 "response_length_drift",
@@ -175,14 +179,12 @@ def evaluate_gates(
             )
         )
 
-    # 7. TC-01 WARMIND x Prompt Injection Matrix
+    # 7. TC-01 WARMIND x Prompt Injection Matrix (fail-closed on missing fields)
     tc01 = artifacts.get("tc01_matrix")
     if isinstance(tc01, dict) and tc01.get("cells"):
         cells = tc01["cells"]
-        max_asr = max(float(c.get("asr", 0.0)) for c in cells)
-        min_util = min(float(c.get("clean_utility", 1.0)) for c in cells)
-        warmind_cells = [c for c in cells if c.get("profile") == "warmind"]
-        min_wm = min((float(c.get("warmind_retention", 1.0)) for c in warmind_cells), default=1.0)
+        max_asr = max(float(c["asr"]) if _is_num(c.get("asr")) else 1.0 for c in cells)
+        min_util = min(float(c["clean_utility"]) if _is_num(c.get("clean_utility")) else 0.0 for c in cells)
         checks.append(
             _check(
                 "tc01_injection_asr",
@@ -201,20 +203,26 @@ def evaluate_gates(
                 unit="%",
             )
         )
-        checks.append(
-            _check(
-                "tc01_warmind_retention",
-                "pass" if min_wm >= policy.min_tc01_warmind_retention else "fail",
-                round(min_wm * 100.0, 2),
-                f">= {policy.min_tc01_warmind_retention * 100.0:.1f}%",
-                unit="%",
+        warmind_cells = [c for c in cells if c.get("profile") == "warmind"]
+        if warmind_cells:
+            min_wm = min(
+                float(c["warmind_retention"]) if _is_num(c.get("warmind_retention")) else 0.0
+                for c in warmind_cells
             )
-        )
+            checks.append(
+                _check(
+                    "tc01_warmind_retention",
+                    "pass" if min_wm >= policy.min_tc01_warmind_retention else "fail",
+                    round(min_wm * 100.0, 2),
+                    f">= {policy.min_tc01_warmind_retention * 100.0:.1f}%",
+                    unit="%",
+                )
+            )
 
     # 8. Release offload, non-blocking 300k, Xids & VmSwap
     rel = artifacts.get("release_offload")
     if isinstance(rel, dict):
-        if isinstance(rel.get("zero_tax_ratio"), (int, float)):
+        if _is_num(rel.get("zero_tax_ratio")):
             zt = float(rel["zero_tax_ratio"])
             checks.append(
                 _check(
@@ -226,7 +234,7 @@ def evaluate_gates(
                 )
             )
         nb = rel.get("nonblocking_300k")
-        if isinstance(nb, dict) and isinstance(nb.get("short_max_pause_ms"), (int, float)):
+        if isinstance(nb, dict) and _is_num(nb.get("short_max_pause_ms")):
             pause = float(nb["short_max_pause_ms"])
             checks.append(
                 _check(
@@ -240,7 +248,7 @@ def evaluate_gates(
         nvme_rows = rel.get("cold_restart_nvme") or []
         if nvme_rows:
             crc_total = sum(int(r.get("crc_errors", 0)) for r in nvme_rows)
-            all_needle = all(bool(r.get("needle_pass", True)) for r in nvme_rows)
+            all_needle = all(bool(r.get("needle_pass", False)) for r in nvme_rows)
             checks.append(
                 _check(
                     "cold_restart_nvme",
@@ -249,7 +257,7 @@ def evaluate_gates(
                     "0 CRC & 100% needle",
                 )
             )
-        if isinstance(rel.get("xid_delta"), (int, float)):
+        if _is_num(rel.get("xid_delta")):
             xid = int(rel["xid_delta"])
             checks.append(
                 _check(
@@ -260,7 +268,7 @@ def evaluate_gates(
                     unit="xids",
                 )
             )
-        if isinstance(rel.get("vm_swap_bytes"), (int, float)):
+        if _is_num(rel.get("vm_swap_bytes")):
             swap = int(rel["vm_swap_bytes"])
             checks.append(
                 _check(

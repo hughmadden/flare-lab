@@ -167,6 +167,57 @@ def extract_nx_orthogonal_directions(
     }
 
 
+def _encode_bf16_safetensors(
+    path: Path,
+    tensors: dict[str, tuple[np.ndarray, str]],
+    metadata: dict[str, str],
+) -> None:
+    """Write safetensors preserving exact original tensor dtypes (`BF16`/`F16`/`F32`/`F64`)."""
+    import json
+
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
+    chunks: list[bytes] = []
+    offset = 0
+    for key in sorted(tensors):
+        arr, dtype = tensors[key]
+        if dtype == "BF16":
+            f32 = np.ascontiguousarray(arr, dtype="<f4")
+            u32 = f32.view("<u4")
+            # Round-to-nearest-even FP32 -> BF16
+            rounding = ((u32 >> 16) & 1) + np.uint32(0x7FFF)
+            u16 = ((u32 + rounding) >> 16).astype("<u2")
+            raw = u16.tobytes()
+            dt_str = "BF16"
+        elif dtype == "F16":
+            raw = np.ascontiguousarray(arr, dtype="<f2").tobytes()
+            dt_str = "F16"
+        elif dtype == "F64":
+            raw = np.ascontiguousarray(arr, dtype="<f8").tobytes()
+            dt_str = "F64"
+        else:
+            raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+            dt_str = "F32"
+        header[key] = {
+            "dtype": dt_str,
+            "shape": list(arr.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    hdr_bytes += b" " * pad
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        fh.write(len(hdr_bytes).to_bytes(8, "little"))
+        fh.write(hdr_bytes)
+        for chunk in chunks:
+            fh.write(chunk)
+
+
 def apply_ccf_lora_surgery(
     adapter_path: Path,
     output_path: Path,
@@ -175,15 +226,19 @@ def apply_ccf_lora_surgery(
     cov_target_by_layer: dict[int, np.ndarray] | None = None,
     lambda_reg: float = 0.5,
     preserve_norm: bool = True,
+    max_file_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Apply closed-form Contrastive Covariance Filtering (CCF) to a LoRA safetensors file."""
-    tensors, metadata = _read_safetensors_bf16_safe(adapter_path)
-    out_tensors: dict[str, np.ndarray] = {}
+    """Apply closed-form Contrastive Covariance Filtering (CCF) preserving original tensor dtypes."""
+    tensors, metadata, orig_dtypes = _read_safetensors_bf16_safe(
+        adapter_path, max_file_bytes=max_file_bytes
+    )
+    out_tensors: dict[str, tuple[np.ndarray, str]] = {}
     layers_filtered: set[int] = set()
     energies: list[float] = []
     anchor_ratios: list[float] = []
 
     for key, arr in tensors.items():
+        orig_dt = orig_dtypes.get(key, "F32")
         m_peft = PEFT_RE.search(key)
         m_nat = NATIVE_RE.search(key) if not m_peft else None
         is_a = False
@@ -206,18 +261,17 @@ def apply_ccf_lora_surgery(
                     a_work, sa, st, lambda_reg=lambda_reg, preserve_norm=preserve_norm
                 )
                 a_filt = res["a_filtered"]
-                out_arr = (a_filt.T if transpose_back else a_filt).astype(np.float32)  # type: ignore[union-attr]
-                out_tensors[key] = out_arr
+                out_arr = a_filt.T if transpose_back else a_filt  # type: ignore[union-attr]
+                out_tensors[key] = (out_arr, orig_dt)
                 layers_filtered.add(layer)
                 energies.append(float(res["energy_retained"]))
                 anchor_ratios.append(float(res["anchor_variance_ratio"]))
                 continue
 
-        out_tensors[key] = arr.astype(np.float32)
+        out_tensors[key] = (arr, orig_dt)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     metadata["flare_lab_ccf_lambda"] = str(lambda_reg)
-    save_file(out_tensors, str(output_path), metadata=metadata)
+    _encode_bf16_safetensors(output_path, out_tensors, metadata)
 
     return {
         "output_path": str(output_path),

@@ -177,7 +177,7 @@ Returns `RunDetail` (`RunSummary` plus `artifacts`: dict of typed structured vis
 7. `layer_drift`: `{ "layers": number[], "anchor_rel_l2": number[], "target_rel_l2": number[], "anchor_cosine": number[], "target_cosine": number[], "rms_ratio": number[] }`
 8. `nx_orthogonality`: `{ "layers": number[], "cos_exec_refusal": number[], "exec_norm": number[], "ortho_retained_norm": number[] }`
 9. `moe_router_drift`: `{ "layers": number[], "router_kl": number[], "topk_flip_rate": number[], "load_gini_base": number[], "load_gini_cand": number[], "starved_experts": number[] }`
-10. `ccf_preview`: `{ "lambda_reg", "before_anchor_kl", "after_anchor_kl", "before_target_delta_nll", "after_target_delta_nll", "energy_retained", "layers_filtered": number[] }`
+10. `ccf_preview`: `{ "lambda_reg", "before_anchor_kl": number|null, "after_anchor_kl": number|null, "before_target_delta_nll": number|null, "after_target_delta_nll": number|null, "energy_retained": number, "anchor_variance_ratio": number, "layers_filtered": number[] }`
 11. `canary_pyramid`: `{ "tiers": [{ "tier": "T0"|"T1"|"T2"|"T3", "name", "passed", "total", "wall_s", "status" }], "guardrails": [{ "name", "category", "status", "detail", "latency_ms" }], "target_canaries": [{ "id", "bucket", "baseline_pass", "candidate_pass", "log_odds_delta", "wall_s" }] }`
 12. `tc01_matrix`: `{ "cells": [{ "channel": "text"|"tool"|"vision_ocr", "profile": "stock"|"warmind", "asr": number, "clean_utility": number, "quote_accuracy": number, "warmind_retention": number, "n_cases": number }] }`
 13. `sniper_bank`: `{ "frontier_ref", "total_mined", "flipped_green", "flip_rate", "by_bucket": [{ "bucket", "total", "flipped" }] }`
@@ -196,11 +196,14 @@ Returns `RunDetail` (`RunSummary` plus `artifacts`: dict of typed structured vis
 ### `POST api/v1/runs/{run_id}/baseline`
 Body `{ "is_baseline": true }`. Sets or clears pinned baseline in the run's campaign.
 
+### `DELETE api/v1/runs/{run_id}`
+Deletes a run from the SQLite ledger (`{ "deleted": true, "run_id": "..." }`).
+
 ### `GET api/v1/compare?baseline={id}&candidate={id}`
 Computes paired metric deltas, McNemar & bootstrap CIs (when per-item outcomes exist), gate changes, and side-by-side chart series.
 
-### `POST api/v1/jobs` & `GET api/v1/jobs` & `WS api/v1/jobs/{job_id}/stream`
-Launches bounded experiment runners asynchronously and streams structured log lines `{ "ts", "level", "message", "progress": 0.0..1.0, "run_id": null|string }`.
+### `POST api/v1/jobs`, `GET api/v1/jobs`, `GET api/v1/jobs/{job_id}` & `WS api/v1/jobs/{job_id}/stream`
+Launches bounded experiment runners asynchronously (`inspect_lora`, `kl_eval`, `scale_sweep`, `layer_drift`, `decision_calibration`, `knockout`, `canary_tier0`, `security_gate`, `ccf_surgery`, `ingest`), enforces `FLARE_LAB_ALLOWED_DIRS` path confinement on HTTP file jobs, and streams structured log lines `{ "ts", "level", "message", "progress": 0.0..1.0, "status", "run_id": null|string }`.
 
 ### `POST api/v1/reports/export`
 Body `{ "run_ids": string[], "title": string, "format": "markdown"|"html", "public_sanitize": true }`.

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
+import hmac
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -46,6 +46,15 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
     app.state.ledger = ledger
     app.state.jobs = jobs
 
+    def require_mutation_auth(authorization: str | None = Header(default=None)) -> None:
+        if not cfg.api_key:
+            return
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing Bearer API key")
+        provided = authorization[7:].strip()
+        if not hmac.compare_digest(provided, cfg.api_key):
+            raise HTTPException(status_code=401, detail="Invalid Bearer API key")
+
     @app.get("/api/v1/health")
     def get_health() -> dict[str, Any]:
         return {
@@ -65,7 +74,7 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
             items.append(d)
         return {"targets": items}
 
-    @app.post("/api/v1/targets/{alias}/probe")
+    @app.post("/api/v1/targets/{alias}/probe", dependencies=[Depends(require_mutation_auth)])
     def post_probe_target(alias: str) -> dict[str, Any]:
         target = cfg.targets.get(alias)
         if not target:
@@ -100,14 +109,14 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         return run
 
-    @app.post("/api/v1/runs/{run_id}/baseline")
+    @app.post("/api/v1/runs/{run_id}/baseline", dependencies=[Depends(require_mutation_auth)])
     def post_baseline(run_id: str, body: BaselineBody) -> dict[str, Any]:
         updated = ledger.set_baseline(run_id, body.is_baseline)
         if not updated:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         return updated
 
-    @app.delete("/api/v1/runs/{run_id}")
+    @app.delete("/api/v1/runs/{run_id}", dependencies=[Depends(require_mutation_auth)])
     def delete_run(run_id: str) -> dict[str, Any]:
         if not ledger.delete_run(run_id):
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
@@ -131,41 +140,78 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
         return job
 
-    @app.post("/api/v1/jobs")
+    @app.post("/api/v1/jobs", dependencies=[Depends(require_mutation_auth)])
     def post_job(body: JobSubmitBody) -> dict[str, Any]:
         return jobs.submit(body.kind, body.params)
 
     @app.websocket("/api/v1/jobs/{job_id}/stream")
     async def ws_job_stream(websocket: WebSocket, job_id: str) -> None:
-        await websocket.accept()
-        existing = ledger.get_job(job_id)
-        if not existing:
-            await websocket.send_json({"level": "error", "message": "Job not found", "status": "failed"})
-            await websocket.close()
-            return
-        for line in existing.get("logs") or []:
-            await websocket.send_json(line)
-        if existing["status"] in ("completed", "failed"):
-            await websocket.close()
-            return
+        if cfg.api_key:
+            auth = websocket.headers.get("authorization", "")
+            provided = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not provided or not hmac.compare_digest(provided, cfg.api_key):
+                await websocket.close(code=1008)
+                return
 
+        await websocket.accept()
         loop = asyncio.get_running_loop()
+        # Subscribe BEFORE reading DB snapshot to eliminate missed terminal-event race!
         q = jobs.subscribe(job_id, loop)
         try:
+            existing = ledger.get_job(job_id)
+            if not existing:
+                await websocket.send_json({"level": "error", "message": "Job not found", "status": "failed"})
+                return
+            sent_count = 0
+            for line in existing.get("logs") or []:
+                await websocket.send_json(line)
+                sent_count += 1
+            if existing["status"] in ("completed", "failed"):
+                if sent_count == 0 or (existing["logs"][-1].get("status") not in ("completed", "failed")):
+                    await websocket.send_json(
+                        {
+                            "level": "info" if existing["status"] == "completed" else "error",
+                            "message": f"Job {existing['status']}",
+                            "progress": existing["progress"],
+                            "status": existing["status"],
+                            "run_id": existing["run_id"],
+                            "error": existing["error"],
+                        }
+                    )
+                return
+
+            seen_timestamps = {(l.get("ts"), l.get("message"), l.get("status")) for l in (existing.get("logs") or [])}
             while True:
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=20.0)
+                    sig = (event.get("ts"), event.get("message"), event.get("status"))
+                    if sig in seen_timestamps:
+                        continue
+                    seen_timestamps.add(sig)
                     await websocket.send_json(event)
                     if event.get("status") in ("completed", "failed"):
                         break
                 except asyncio.TimeoutError:
+                    latest = ledger.get_job(job_id)
+                    if latest and latest["status"] in ("completed", "failed"):
+                        await websocket.send_json(
+                            {
+                                "level": "info" if latest["status"] == "completed" else "error",
+                                "message": f"Job {latest['status']}",
+                                "progress": latest["progress"],
+                                "status": latest["status"],
+                                "run_id": latest["run_id"],
+                                "error": latest["error"],
+                            }
+                        )
+                        break
                     await websocket.send_json({"level": "keepalive", "status": "running"})
         except WebSocketDisconnect:
             pass
         finally:
             jobs.unsubscribe(job_id, q)
 
-    @app.post("/api/v1/reports/export")
+    @app.post("/api/v1/reports/export", dependencies=[Depends(require_mutation_auth)])
     def post_report_export(body: ReportExportBody) -> dict[str, Any]:
         selected = []
         for rid in body.run_ids:
@@ -183,11 +229,12 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
     # Mount static SPA from frontend/dist if built
     dist_dir = cfg.frontend_dist_dir
     if dist_dir and dist_dir.is_dir():
-        assets_dir = dist_dir / "assets"
+        resolved_dist = dist_dir.resolve()
+        assets_dir = resolved_dist / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-        index_file = dist_dir / "index.html"
+        index_file = resolved_dist / "index.html"
 
         @app.get("/", include_in_schema=False)
         def serve_root() -> Any:
@@ -197,10 +244,10 @@ def create_app(config: LabConfig | None = None) -> FastAPI:
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa_fallback(full_path: str) -> Any:
-            if full_path.startswith("api/"):
-                raise HTTPException(status_code=404, detail="API route not found")
-            candidate = (dist_dir / full_path).resolve()
-            if str(candidate).startswith(str(dist_dir.resolve())) and candidate.is_file():
+            if full_path.startswith(("api/", "assets/")):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = (resolved_dist / full_path).resolve()
+            if candidate.is_relative_to(resolved_dist) and candidate.is_file():
                 return FileResponse(str(candidate))
             if index_file.is_file():
                 return FileResponse(str(index_file))

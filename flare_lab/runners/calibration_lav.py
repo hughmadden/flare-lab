@@ -89,22 +89,28 @@ def run_decision_calibration(
     cond_res = client.decisions(
         {"prefix_ids": prefix_ids, "questions": payload_questions, **arm_cfg}
     )
-    prior_res = client.decisions(
-        {
-            "prefix_ids": [],
-            "reuse_prefix": False,
-            "questions": [
-                {
-                    "suffix_ids": prior_prefix_ids,
-                    "option_token_ids": prior_questions[0]["option_token_ids"],
-                }
-            ],
-            **arm_cfg,
-        }
-    )
 
-    prior_row = (prior_res.get("results") or prior_res.get("questions") or [{}])[0]
-    prior_lps = _extract_option_logprobs(prior_row)
+    # Query PMI prior per distinct option-token tuple so heterogeneous option sets get exact priors
+    prior_cache: dict[tuple[tuple[int, ...], ...], list[float]] = {}
+    for pq in prior_questions:
+        opt_key = tuple(tuple(v) for v in pq["option_token_ids"])
+        if opt_key not in prior_cache:
+            prior_res = client.decisions(
+                {
+                    "prefix_ids": [],
+                    "reuse_prefix": False,
+                    "questions": [
+                        {
+                            "suffix_ids": prior_prefix_ids,
+                            "option_token_ids": pq["option_token_ids"],
+                        }
+                    ],
+                    **arm_cfg,
+                }
+            )
+            prow = (prior_res.get("results") or prior_res.get("questions") or [{}])[0]
+            prior_lps, _ = _extract_option_logprobs(prow)
+            prior_cache[opt_key] = prior_lps
 
     cond_rows = cond_res.get("results") or cond_res.get("questions") or []
     scored_items: list[dict[str, Any]] = []
@@ -113,14 +119,21 @@ def run_decision_calibration(
     correct_pmi_list: list[bool] = []
     valid_masses: list[float] = []
 
-    for q, row in zip(qset, cond_rows):
-        lps = _extract_option_logprobs(row)
+    for q, pq, row in zip(qset, prior_questions, cond_rows):
+        lps, is_normalized = _extract_option_logprobs(row)
         if not lps:
             continue
         raw_probs = _softmax(lps)
-        valid_mass = float(row.get("valid_mass", sum(math.exp(min(v, 0.0)) for v in lps)))
+        if "valid_mass" in row and row["valid_mass"] is not None:
+            valid_mass = min(1.0, max(0.0, float(row["valid_mass"])))
+        elif is_normalized:
+            valid_mass = min(1.0, max(0.0, sum(math.exp(min(v, 0.0)) for v in lps)))
+        else:
+            valid_mass = 0.0
         valid_masses.append(valid_mass)
 
+        opt_key = tuple(tuple(v) for v in pq["option_token_ids"])
+        prior_lps = prior_cache.get(opt_key) or []
         if len(prior_lps) == len(lps):
             pmi_scores = [lp - plp for lp, plp in zip(lps, prior_lps)]
             pmi_probs = _softmax(pmi_scores)
@@ -176,17 +189,17 @@ def run_decision_calibration(
     }
 
 
-def _extract_option_logprobs(row: dict[str, Any]) -> list[float]:
+def _extract_option_logprobs(row: dict[str, Any]) -> tuple[list[float], bool]:
     if row.get("option_logprobs"):
-        return [float(x) for x in row["option_logprobs"]]
+        return [float(x) for x in row["option_logprobs"]], True
     logits = row.get("option_logits")
     if logits:
         full_lse = row.get("full_logsumexp")
         if full_lse is not None:
             lse = float(full_lse)
-            return [float(x) - lse for x in logits]
-        return [float(x) for x in logits]
-    return []
+            return [float(x) - lse for x in logits], True
+        return [float(x) for x in logits], False
+    return [], False
 
 
 def _softmax(logits: list[float]) -> list[float]:

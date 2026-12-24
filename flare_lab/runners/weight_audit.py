@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mmap
 import re
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,9 @@ from safetensors import safe_open
 
 from ..stats import lora_factor_svd
 
-# Supports both HF PEFT keys and native Flare/blocks keys:
-#   base_model.model.model.layers.30.self_attn.q_a_proj.lora_A.weight
-#   model.layers.30.mlp.shared_experts.down_proj.lora_B.weight
-#   blocks.30.wq_a.lora_a
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB header safety cap
+DEFAULT_MAX_ADAPTER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB file size safety cap
+
 PEFT_RE = re.compile(
     r"(?:^|\.)layers\.(\d+)\.(.+?)\.lora_([AB])(?:\.default)?\.weight$"
 )
@@ -63,81 +63,104 @@ def _lookup_pattern(pattern_map: dict[str, Any], layer: int, raw_proj: str, cano
     return None
 
 
-def _to_f64_2d(tensor: Any) -> np.ndarray:
-    arr = np.asarray(tensor)
-    if arr.dtype.kind == "V" or str(arr.dtype) == "bfloat16":
-        # Manual BF16 -> FP32 bit shift when numpy receives raw uint16/bfloat16 views
-        u16 = arr.view(np.uint16).astype(np.uint32)
-        arr = (u16 << 16).view(np.float32)
-    return arr.astype(np.float64)
+def _stream_blake2b_hex(path: Path, *, max_bytes: int | None = None) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    seen = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            seen += len(chunk)
+            if max_bytes is not None and seen > max_bytes:
+                raise ValueError(f"File exceeds size limit of {max_bytes} bytes")
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def _load_tensor_f64(handle: Any, key: str) -> np.ndarray:
-    """Load safetensors tensor robustly across FP32/FP16/BF16 without requiring PyTorch."""
-    try:
-        arr = handle.get_tensor(key)
-        return _to_f64_2d(arr)
-    except TypeError:
-        # Pure-numpy safetensors backend raises TypeError on bfloat16; fallback via raw slice bytes
-        raw_slice = handle.get_slice(key)
-        shape = raw_slice.get_shape()
-        dtype_str = str(raw_slice.get_dtype()).lower()
-        if "bf16" in dtype_str or "bfloat16" in dtype_str:
-            # Use PyTorch only if installed; otherwise read raw file buffer directly
-            try:
-                import torch  # type: ignore[import-not-found]
+def _read_safetensors_bf16_safe(
+    path: Path,
+    *,
+    max_file_bytes: int | None = DEFAULT_MAX_ADAPTER_BYTES,
+) -> tuple[dict[str, np.ndarray], dict[str, str], dict[str, str]]:
+    """Read tensors via bounded mmap as float64 numpy arrays, supporting BF16 with zero Torch dependency.
 
-                with safe_open(handle._filename, framework="pt", device="cpu") as pt_f:  # type: ignore[attr-defined]
-                    return pt_f.get_tensor(key).to(torch.float32).numpy().astype(np.float64)
-            except ImportError as exc:
-                raise RuntimeError(
-                    f"BF16 tensor '{key}' (shape {shape}) requires torch or safetensors BF16 reader"
-                ) from exc
-        raise
-
-
-def _read_safetensors_bf16_safe(path: Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-    """Read all tensors from a safetensors file as float64 numpy arrays, supporting BF16 with zero Torch dependency."""
-    raw = path.read_bytes()
-    if len(raw) < 8:
-        raise ValueError(f"Invalid safetensors file: {path}")
-    header_len = int.from_bytes(raw[:8], "little")
-    header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
-    data_base = 8 + header_len
-    metadata = {str(k): str(v) for k, v in (header.get("__metadata__") or {}).items()}
+    Returns `(tensors_f64, metadata, orig_dtypes)` where `orig_dtypes[k]` records `'BF16'|'F16'|'F32'|'F64'`.
+    """
+    st = path.stat()
+    if not path.is_file():
+        raise ValueError(f"Not a regular file: {path}")
+    file_size = st.st_size
+    if file_size < 8:
+        raise ValueError(f"Invalid safetensors file (too small): {path}")
+    if max_file_bytes is not None and file_size > max_file_bytes:
+        raise ValueError(
+            f"Safetensors file ({file_size} bytes) exceeds limit ({max_file_bytes} bytes)"
+        )
 
     tensors: dict[str, np.ndarray] = {}
-    for key, info in header.items():
-        if key == "__metadata__":
-            continue
-        dtype = str(info["dtype"]).upper()
-        shape = tuple(int(s) for s in info["shape"])
-        start, end = info["data_offsets"]
-        buf = memoryview(raw)[data_base + start : data_base + end]
-        if dtype == "BF16":
-            u16 = np.frombuffer(buf, dtype="<u2").reshape(shape)
-            f32 = (u16.astype(np.uint32) << 16).view(np.float32)
-            tensors[key] = f32.astype(np.float64)
-        elif dtype == "F16":
-            tensors[key] = np.frombuffer(buf, dtype="<f2").reshape(shape).astype(np.float64)
-        elif dtype == "F32":
-            tensors[key] = np.frombuffer(buf, dtype="<f4").reshape(shape).astype(np.float64)
-        elif dtype == "F64":
-            tensors[key] = np.frombuffer(buf, dtype="<f8").reshape(shape)
-        else:
-            # Fallback via safetensors library for any other supported dtype
-            with safe_open(str(path), framework="numpy", device="cpu") as f:
-                tensors[key] = _load_tensor_f64(f, key)
-    return tensors, metadata
+    orig_dtypes: dict[str, str] = {}
+
+    with path.open("rb") as fh:
+        header_len_bytes = fh.read(8)
+        header_len = int.from_bytes(header_len_bytes, "little")
+        if header_len <= 0 or header_len > MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+            raise ValueError(f"Invalid safetensors header length {header_len} for size {file_size}")
+        header = json.loads(fh.read(header_len).decode("utf-8"))
+        data_base = 8 + header_len
+        data_len = file_size - data_base
+        metadata = {str(k): str(v) for k, v in (header.get("__metadata__") or {}).items()}
+
+        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            for key, info in header.items():
+                if key == "__metadata__":
+                    continue
+                dtype = str(info["dtype"]).upper()
+                shape = tuple(int(s) for s in info["shape"])
+                start, end = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+                if start < 0 or end < start or end > data_len:
+                    raise ValueError(f"Invalid tensor offsets [{start}, {end}] for '{key}'")
+                orig_dtypes[key] = dtype
+                tensors[key] = _decode_mmap_tensor(mm, data_base + start, end - start, dtype, shape, path, key)
+    return tensors, metadata, orig_dtypes
+
+
+def _decode_mmap_tensor(
+    mm: mmap.mmap,
+    offset: int,
+    nbytes: int,
+    dtype: str,
+    shape: tuple[int, ...],
+    path: Path,
+    key: str,
+) -> np.ndarray:
+    if dtype == "BF16":
+        u16 = np.frombuffer(mm, dtype="<u2", count=nbytes // 2, offset=offset).reshape(shape)
+        return ((u16.astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
+    if dtype == "F16":
+        return np.frombuffer(mm, dtype="<f2", count=nbytes // 2, offset=offset).reshape(shape).astype(np.float64)
+    if dtype == "F32":
+        return np.frombuffer(mm, dtype="<f4", count=nbytes // 4, offset=offset).reshape(shape).astype(np.float64)
+    if dtype == "F64":
+        return np.frombuffer(mm, dtype="<f8", count=nbytes // 8, offset=offset).reshape(shape).copy()
+    with safe_open(str(path), framework="numpy", device="cpu") as sf:
+        return np.asarray(sf.get_tensor(key), dtype=np.float64)
 
 
 def inspect_lora_safetensors(
     adapter_path: Path,
     *,
     adapter_name: str | None = None,
+    runtime_scale: float = 1.0,
     override_scale: float | None = None,
+    max_file_bytes: int | None = DEFAULT_MAX_ADAPTER_BYTES,
 ) -> dict[str, Any]:
-    """Inspect a LoRA directory or `.safetensors` file and return complete SVD & saturation metrics."""
+    """Inspect a LoRA directory or `.safetensors` file and return complete SVD & saturation metrics.
+
+    `runtime_scale` (default `1.0`) multiplies the intrinsic PEFT `lora_alpha / r` scale from
+    `adapter_config.json`, matching Flare runtime `lora_scale` semantics.
+    Use `override_scale` only to replace intrinsic PEFT scale completely.
+    """
     p = adapter_path.expanduser().resolve()
     if p.is_dir():
         st_file = p / "adapter_model.safetensors"
@@ -158,8 +181,8 @@ def inspect_lora_safetensors(
     if cfg_file.is_file():
         cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
 
-    tensors, _ = _read_safetensors_bf16_safe(st_file)
-    digest = hashlib.blake2b(st_file.read_bytes(), digest_size=16).hexdigest()
+    tensors, _, _ = _read_safetensors_bf16_safe(st_file, max_file_bytes=max_file_bytes)
+    digest = _stream_blake2b_hex(st_file, max_bytes=max_file_bytes)
 
     pairs: dict[tuple[int, str, str], dict[str, np.ndarray]] = {}
     detected_format = "peft"
@@ -169,7 +192,7 @@ def inspect_lora_safetensors(
             layer = int(m_peft.group(1))
             raw_proj = m_peft.group(2)
             canon_proj = _canonical_proj(raw_proj)
-            side = m_peft.group(3)  # 'A' or 'B'
+            side = m_peft.group(3)
             pairs.setdefault((layer, raw_proj, canon_proj), {})[side] = arr
             continue
         m_nat = NATIVE_RE.search(key)
@@ -179,7 +202,6 @@ def inspect_lora_safetensors(
             raw_proj = m_nat.group(2)
             canon_proj = _canonical_proj(raw_proj)
             side = "A" if m_nat.group(3) == "a" else "B"
-            # Native blocks layout stores matmul orientation A:[in,r], B:[r,out] -> transpose to [r,in]/[out,r]
             pairs.setdefault((layer, raw_proj, canon_proj), {})[side] = arr.T
 
     if not pairs:
@@ -214,16 +236,17 @@ def inspect_lora_safetensors(
             eff_r = pat_r or default_r or float(r)
             if pat_a is not None:
                 alpha = pat_a
-                scale = alpha / max(eff_r, 1.0)
+                peft_scale = alpha / max(eff_r, 1.0)
             elif default_alpha is not None:
                 alpha = float(default_alpha)
-                scale = alpha / max(eff_r, 1.0)
+                peft_scale = alpha / max(eff_r, 1.0)
             elif direct_scale is not None:
-                scale = float(direct_scale)
-                alpha = scale * eff_r
+                peft_scale = float(direct_scale)
+                alpha = peft_scale * eff_r
             else:
                 alpha = float(r)
-                scale = 1.0
+                peft_scale = 1.0
+            scale = peft_scale * float(runtime_scale)
 
         svd = lora_factor_svd(a_mat, b_mat, scale=scale)
         layers_set.add(layer)
@@ -257,7 +280,6 @@ def inspect_lora_safetensors(
         norm_matrix[li][pi] = m["frobenius_ba"]
         erank_matrix[li][pi] = m["erank"]
 
-    # Mean singular value scree across modules padded to max rank
     max_r = max((len(s) for s in all_sigmas), default=0)
     scree: list[dict[str, Any]] = []
     if max_r > 0:
