@@ -109,8 +109,10 @@ def _measure_prompt_group_drift(
     c_res = client.extract(
         {"token_id_lists": token_lists, "layers": layers, "pool": "last", **candidate_arm}
     )
-    b_vecs = np.asarray(b_res.get("vectors") or b_res.get("activations"), dtype=np.float64)
-    c_vecs = np.asarray(c_res.get("vectors") or c_res.get("activations"), dtype=np.float64)
+    b_raw = b_res["vectors"] if "vectors" in b_res else b_res.get("activations")
+    c_raw = c_res["vectors"] if "vectors" in c_res else c_res.get("activations")
+    b_vecs = np.asarray(b_raw, dtype=np.float64)
+    c_vecs = np.asarray(c_raw, dtype=np.float64)
     # Expected shape [N_prompts, N_layers, H] or [N_layers, H]
     if b_vecs.ndim == 2:
         b_vecs = b_vecs[None, :, :]
