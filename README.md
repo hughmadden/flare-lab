@@ -25,9 +25,14 @@ python3 -m pytest tests
 cd frontend && npm install && npm run build && cd ..
 
 # Run server (serves API + static SPA)
+# Copy configs/targets.unified-baseline.example.yaml to a local targets.yaml first
 FLARE_LAB_DATA_DIR=/path/to/data FLARE_LAB_TARGETS=/path/to/targets.yaml \
   flare-lab serve --host 127.0.0.1 --port 8020
 ```
+
+## Unified Baseline Target Profiles (`unified-flare-20261226`)
+
+See [configs/targets.unified-baseline.example.yaml](configs/targets.unified-baseline.example.yaml) for ready-to-adapt loopback target templates covering `sm89-tp8-unified` (`8x-4090D-SM89-TP8`), `sm121-tp4-unified` (`4x-GB10-SM121-TP4`), and `sm120-tp4-unified` (`4x-Blackwell-SM120-TP4`) with Vision ALWAYS ON, separate `FLARE_API_KEY` / `FLARE_ADMIN_API_KEY` env-var auth, and dedicated `admin_base_url` ports compatible with Signed Inference QoS v1 (`--qos-verifier-file` + separated loopback `--admin-bind`).
 
 ## Security & Privacy Model
 

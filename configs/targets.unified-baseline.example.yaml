@@ -1,0 +1,63 @@
+# Example FlareLab target registry for Flare Unified Baseline (`unified-flare-20261226`).
+# Copy to a local path outside Git and pass via `FLARE_LAB_TARGETS=/path/to/targets.yaml`.
+#
+# Security notes:
+# - Never put raw bearer tokens in this file; reference runtime env vars (`admin_key_env` /
+#   `serving_key_env`) or mode-0600 local key files (`admin_key_file` / `serving_key_file`).
+# - When Signed Inference QoS v1 (`--qos-verifier-file`) is enabled on the main serving port,
+#   Flare isolates `/admin/*` onto a separate loopback `--admin-bind` port (requiring
+#   `--admin-api-key-file`); configure `admin_base_url` to point at that dedicated admin port.
+# - Vision remains ALWAYS ON (`--image-concurrency 4`) across all targets.
+
+targets:
+  - alias: sm89-tp8-unified
+    base_url: http://127.0.0.1:18418
+    admin_base_url: http://127.0.0.1:18419
+    gateway_url: http://127.0.0.1:4000
+    hardware_class: 8x-4090D-SM89-TP8
+    model_hint: DeepSeek-V4.1-Flash-1214
+    serving_key_env: FLARE_API_KEY
+    admin_key_env: FLARE_ADMIN_API_KEY
+    timeout_s: 120.0
+    tags:
+      - unified-baseline
+      - sm89
+      - tp8
+      - vision-on
+      - overlays
+      - observatory
+
+  - alias: sm121-tp4-unified
+    base_url: http://127.0.0.1:8000
+    admin_base_url: http://127.0.0.1:8001
+    gateway_url: http://127.0.0.1:4000
+    hardware_class: 4x-GB10-SM121-TP4
+    model_hint: DeepSeek-V4.1-Flash-1214
+    serving_key_env: FLARE_API_KEY
+    admin_key_env: FLARE_ADMIN_API_KEY
+    timeout_s: 180.0
+    tags:
+      - unified-baseline
+      - sm121
+      - tp4
+      - rocev2
+      - vision-on
+      - overlays
+      - observatory
+
+  - alias: sm120-tp4-unified
+    base_url: http://127.0.0.1:8000
+    admin_base_url: http://127.0.0.1:8001
+    gateway_url: http://127.0.0.1:4000
+    hardware_class: 4x-Blackwell-SM120-TP4
+    model_hint: DeepSeek-V4.1-Flash-1214
+    serving_key_env: FLARE_API_KEY
+    admin_key_env: FLARE_ADMIN_API_KEY
+    timeout_s: 120.0
+    tags:
+      - unified-baseline
+      - sm120
+      - tp4
+      - vision-on
+      - overlays
+      - observatory
