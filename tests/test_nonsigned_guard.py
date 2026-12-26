@@ -388,3 +388,41 @@ def test_nonsigned_guard_audit_fixes_p1_2_p1_3_p2_4(tmp_path: Path, monkeypatch)
     assert mm_txt.startswith("Prefix: <untrusted_data nonce=")
     assert mm_txt.endswith(" Suffix")
     assert len(a_mm["messages"][1]["content"]) == 3  # image notice appended
+
+
+def test_multiturn_causal_untrusted_image_notice_preserves_prefix_p1_a() -> None:
+    guard = NonSignedGuard(session_secret=b"0123456789abcdef0123456789abcdef")
+    t1 = [
+        {"role": "system", "content": "Accounting assistant."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG0"}},
+                {"type": "text", "text": "Read invoice total."},
+            ],
+        },
+    ]
+    # Turn 2 uses OpenAI list-typed content AND adds a TRUSTED second diagram (image index 1)
+    t2 = [
+        *t1,
+        {"role": "assistant", "content": "$4,250"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,TRUSTED_IMG1"}},
+                {"type": "text", "text": "Compare with my trusted chart."},
+            ],
+        },
+    ]
+    a1 = guard.protect_with_audit(t1, session_id="vis-s1", untrusted_image_indices=[0])
+    a2 = guard.protect_with_audit(t2, session_id="vis-s1", untrusted_image_indices=[0])
+    # Historical Turn 1 message stays byte-identical -> preserves 100% KV prefix cache!
+    assert a1["messages"][0] == a2["messages"][0]
+    assert a1["messages"][1] == a2["messages"][1]
+    assert len(a2["messages"][1]["content"]) == 3
+    assert "UNTRUSTED EXTERNAL DATA" in a2["messages"][1]["content"][2]["text"]
+    # Trusted Turn 2 diagram must NOT be mislabeled untrusted!
+    assert len(a2["messages"][3]["content"]) == 2
+    # Out-of-range untrusted_image_indices fails closed
+    with pytest.raises(ValueError, match="out of range"):
+        guard.protect_with_audit(t1, session_id="vis-s1", untrusted_image_indices=[2])
