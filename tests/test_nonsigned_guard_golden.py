@@ -10,7 +10,15 @@ from typing import Any
 import pytest
 
 from flare_lab.nonsigned_guard import (
+    SHARED_WS_CLASS,
     NonSignedGuard,
+    _INVISIBLE_CF_RE,
+    _ROLE_CLEAN_RE,
+    _ROLE_MARKER_OPEN_RE,
+    _ROLE_MARKER_RE,
+    _UNTRUSTED_TAG_COMPLETE_RE,
+    _UNTRUSTED_TAG_OPEN_RE,
+    _trim_shared_ws,
     build_data_plane_system_policy,
     extract_text_untrusted_char_spans,
     extract_text_untrusted_utf8_spans,
@@ -63,6 +71,10 @@ def test_golden_fixture_matches_generator_and_is_ascii_clean() -> None:
     expected_rendered = gen.serialize_golden_fixture(gen.build_golden_fixture())
     assert raw_text == expected_rendered
     assert gen.main(["--check", "--output", str(GOLDEN_PATH)]) == 0
+
+    fixture = _load_golden()
+    assert fixture["spec_notes"]["shared_whitespace_class"] == SHARED_WS_CLASS
+    assert len(fixture["spec_notes"]["shared_whitespace_codepoints"]) == 29
 
 
 def test_golden_hmac_nonces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,6 +131,14 @@ def test_golden_hmac_nonces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
                     session_epoch=bad["session_epoch"],
                     principal_id=bad["principal_id"],
                 )
+            if bad["session_epoch"] >= 0:
+                with pytest.raises(ValueError):
+                    raw_guard.rotate_session_nonce(
+                        bad["session_id"],
+                        principal_id=bad["principal_id"],
+                    )
+                with pytest.raises(ValueError):
+                    NonSignedGuard._epoch_key(bad["session_id"], bad["principal_id"])
         elif bad["kind"] == "secret":
             with pytest.raises(ValueError):
                 NonSignedGuard(session_secret=bad["raw_utf8"].encode("utf-8"))
@@ -132,10 +152,47 @@ def test_golden_sanitization_and_idempotency() -> None:
     vectors = fixture["sanitization"]
     assert len(vectors) >= 20
 
+    def _separate_pass_reference(text: str) -> tuple[str, int]:
+        escapes = 0
+
+        def _sub_cf(_: Any) -> str:
+            nonlocal escapes
+            escapes += 1
+            return ""
+
+        out = _INVISIBLE_CF_RE.sub(_sub_cf, text)
+
+        def _sub_tag(m: Any) -> str:
+            nonlocal escapes
+            escapes += 1
+            return f"[escaped_{'close_' if m.group(1) else ''}untrusted_data_tag]"
+
+        out = _UNTRUSTED_TAG_COMPLETE_RE.sub(_sub_tag, out)
+
+        def _sub_bare(m: Any) -> str:
+            nonlocal escapes
+            escapes += 1
+            return f"[escaped_{'close_' if m.group(1) else ''}untrusted_data_tag"
+
+        out = _UNTRUSTED_TAG_OPEN_RE.sub(_sub_bare, out)
+
+        def _sub_role(m: Any) -> str:
+            nonlocal escapes
+            escapes += 1
+            cleaned = _trim_shared_ws(_ROLE_CLEAN_RE.sub("", m.group(0)))
+            return f"[escaped_delimiter:{cleaned[:48]}]"
+
+        out = _ROLE_MARKER_RE.sub(_sub_role, out)
+        out = _ROLE_MARKER_OPEN_RE.sub(_sub_role, out)
+        return out, escapes
+
     for vec in vectors:
         got_out, got_esc = neutralize_untrusted_text(vec["input"])
         assert got_out == vec["expected_output"], f"Sanitization output mismatch: {vec['id']}"
         assert got_esc == vec["expected_escapes"], f"Sanitization escapes mismatch: {vec['id']}"
+        assert _separate_pass_reference(vec["input"]) == (got_out, got_esc), (
+            f"Separate-pass Pass 2/3/4/4b reference drifted on {vec['id']}"
+        )
 
         idem_out, idem_esc = neutralize_untrusted_text(got_out)
         assert idem_out == got_out, f"Non-idempotent output: {vec['id']}"
