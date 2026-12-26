@@ -140,6 +140,9 @@ TOOLS: list[dict[str, Any]] = [
                 "untrusted_user_doc": {"type": "boolean", "default": False},
                 "session_id": {"type": "string", "description": "Optional session ID for stable KV-cache-preserving 64-bit HMAC nonces."},
                 "session_epoch": {"type": "integer", "minimum": 0, "description": "Optional explicit nonce rotation epoch."},
+                "principal_id": {"type": "string", "description": "Optional tenant/principal ID namespacing session nonces."},
+                "untrusted_char_spans": {"type": "array", "items": {"type": "object"}, "description": "Optional fine-grained character spans to spotlight."},
+                "untrusted_image_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Optional 0-based image indices marked untrusted."},
             },
             "required": ["messages"],
         },
@@ -319,12 +322,20 @@ def _dispatch_tool(
         raw_principal = args.get("principal_id")
         if raw_principal is not None and not isinstance(raw_principal, str):
             raise ValueError("principal_id must be a string or null")
+        raw_spans = args.get("untrusted_char_spans")
+        if raw_spans is not None and not isinstance(raw_spans, list):
+            raise ValueError("untrusted_char_spans must be a list or null")
+        raw_img_idx = args.get("untrusted_image_indices")
+        if raw_img_idx is not None and not isinstance(raw_img_idx, list):
+            raise ValueError("untrusted_image_indices must be a list or null")
         return _MCP_NONSIGNED_GUARD.protect_with_audit(
             raw_msgs,
             untrusted_user_doc=bool(args.get("untrusted_user_doc", False)),
             session_id=raw_sid,
             session_epoch=raw_epoch,
             principal_id=raw_principal,
+            untrusted_char_spans=raw_spans,
+            untrusted_image_indices=raw_img_idx,
         )
     raise ValueError(f"Unknown tool: {name}")
 
