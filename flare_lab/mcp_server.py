@@ -16,6 +16,8 @@ from .nonsigned_guard import NonSignedGuard
 from .runners.surgery import compress_lora_svd, merge_loras_orthogonal
 from .runners.weight_audit import inspect_lora_safetensors
 
+_MCP_NONSIGNED_GUARD = NonSignedGuard.from_env()
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "flare_lab_list_runs",
@@ -136,6 +138,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "messages": {"type": "array", "items": {"type": "object"}},
                 "untrusted_user_doc": {"type": "boolean", "default": False},
+                "session_id": {"type": "string", "description": "Optional session ID for stable KV-cache-preserving 64-bit HMAC nonces."},
+                "session_epoch": {"type": "integer", "minimum": 0, "description": "Optional explicit nonce rotation epoch."},
             },
             "required": ["messages"],
         },
@@ -306,10 +310,21 @@ def _dispatch_tool(
         raw_msgs = args.get("messages")
         if not isinstance(raw_msgs, list):
             raise ValueError("messages must be a list of chat message objects")
-        guard = NonSignedGuard()
-        return guard.protect_with_audit(
+        raw_sid = args.get("session_id")
+        if raw_sid is not None and not isinstance(raw_sid, str):
+            raise ValueError("session_id must be a string or null")
+        raw_epoch = args.get("session_epoch")
+        if raw_epoch is not None and (isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int)):
+            raise ValueError("session_epoch must be a non-negative integer or null")
+        raw_principal = args.get("principal_id")
+        if raw_principal is not None and not isinstance(raw_principal, str):
+            raise ValueError("principal_id must be a string or null")
+        return _MCP_NONSIGNED_GUARD.protect_with_audit(
             raw_msgs,
             untrusted_user_doc=bool(args.get("untrusted_user_doc", False)),
+            session_id=raw_sid,
+            session_epoch=raw_epoch,
+            principal_id=raw_principal,
         )
     raise ValueError(f"Unknown tool: {name}")
 
