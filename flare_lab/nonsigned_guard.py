@@ -202,6 +202,164 @@ def _collect_wrapped_char_spans(msg_idx: int, wrapped: Any, nonce: str) -> list[
     return spans
 
 
+def _require_strict_int(val: Any, field: str) -> int:
+    """Require an exact `int` value (strictly rejecting `bool` and non-ints)."""
+    if type(val) is not int:
+        raise ValueError(f"untrusted_char_spans {field} must be int (not bool), got {type(val).__name__}")
+    return val
+
+
+def _canonicalize_char_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and merge overlapping or adjacent half-open `[start, end)` char intervals.
+
+    Matches Helios `canonicalize_untrusted_spans` semantics (`start <= last_end` merges)
+    so overlapping or adjacent caller spans never duplicate characters or split fences.
+    """
+    merged: list[tuple[int, int]] = []
+    for cs, ce in sorted(intervals):
+        if merged and cs <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], ce))
+        else:
+            merged.append((cs, ce))
+    return merged
+
+
+def _validate_and_index_char_spans(
+    messages: list[dict[str, Any]],
+    untrusted_char_spans: list[dict[str, Any]] | None,
+) -> dict[tuple[int, int | None], list[tuple[int, int]]]:
+    """Fail-closed validation and target-block resolution for caller-supplied `untrusted_char_spans`.
+
+    Resolves omitted `block_index` on list content up front so mixed explicit/omitted spans targeting
+    the same block are grouped and canonicalized together without double-mutating text offsets.
+    """
+    if untrusted_char_spans is None:
+        return {}
+    if not isinstance(untrusted_char_spans, list):
+        raise ValueError("untrusted_char_spans must be a list or None")
+
+    first_role = (
+        str(messages[0].get("role") or "").strip().lower()
+        if messages and isinstance(messages[0], dict)
+        else ""
+    )
+    by_target: dict[tuple[int, int | None], list[tuple[int, int]]] = {}
+
+    for entry in untrusted_char_spans:
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"untrusted_char_spans entries must be dicts, got {type(entry).__name__}"
+            )
+        mi = _require_strict_int(entry.get("message_index"), "message_index")
+        cs = _require_strict_int(entry.get("char_start"), "char_start")
+        ce = _require_strict_int(entry.get("char_end"), "char_end")
+
+        raw_bi_blk = entry.get("block_index")
+        raw_bi_cnt = entry.get("content_index")
+        bi_blk = _require_strict_int(raw_bi_blk, "block_index") if raw_bi_blk is not None else None
+        bi_cnt = _require_strict_int(raw_bi_cnt, "content_index") if raw_bi_cnt is not None else None
+        if bi_blk is not None and bi_cnt is not None and bi_blk != bi_cnt:
+            raise ValueError(
+                f"untrusted_char_spans entry has conflicting block_index={bi_blk} and content_index={bi_cnt}"
+            )
+        bi = bi_blk if bi_blk is not None else bi_cnt
+
+        if mi < 0 or mi >= len(messages):
+            raise ValueError(
+                f"untrusted_char_spans message_index {mi} out of range for {len(messages)} message(s)"
+            )
+        if mi == 0 and first_role in ("system", "developer"):
+            raise ValueError(
+                "untrusted_char_spans cannot target system/developer message at message_index=0"
+            )
+        if cs < 0 or cs >= ce:
+            raise ValueError(
+                f"untrusted_char_spans entry [{cs}, {ce}] must satisfy 0 <= char_start < char_end"
+            )
+
+        target_msg = messages[mi]
+        if not isinstance(target_msg, dict):
+            raise ValueError(f"messages[{mi}] must be a dict")
+        content = target_msg.get("content")
+
+        if isinstance(content, list):
+            if bi is None:
+                b_idx = next(
+                    (
+                        j
+                        for j, blk in enumerate(content)
+                        if isinstance(blk, dict) and blk.get("type") == "text"
+                    ),
+                    None,
+                )
+                if b_idx is None:
+                    raise ValueError(
+                        f"untrusted_char_spans message_index={mi} has list content with no type=='text' dict block"
+                    )
+            else:
+                if bi < 0 or bi >= len(content):
+                    raise ValueError(
+                        f"untrusted_char_spans block_index {bi} out of range for message_index={mi} ({len(content)} block(s))"
+                    )
+                b_idx = bi
+            blk = content[b_idx]
+            if not isinstance(blk, dict) or not isinstance(blk.get("text"), str):
+                raise ValueError(
+                    f"untrusted_char_spans target message_index={mi} block_index={b_idx} must be a dict with str 'text'"
+                )
+            raw_str = blk["text"]
+            resolved_bi: int | None = b_idx
+        elif isinstance(content, str):
+            if bi is not None:
+                raise ValueError(
+                    f"untrusted_char_spans block_index={bi} requires list content on message_index={mi}"
+                )
+            raw_str = content
+            resolved_bi = None
+        else:
+            raise ValueError(
+                f"untrusted_char_spans message_index={mi} content must be str or list, got {type(content).__name__}"
+            )
+
+        if ce > len(raw_str):
+            raise ValueError(
+                f"untrusted_char_spans char_end {ce} exceeds target text length {len(raw_str)} "
+                f"(message_index={mi}, block_index={resolved_bi})"
+            )
+
+        by_target.setdefault((mi, resolved_bi), []).append((cs, ce))
+
+    return {target: _canonicalize_char_intervals(ivals) for target, ivals in by_target.items()}
+
+
+def _spotlight_text_intervals(
+    raw_str: str,
+    intervals: list[tuple[int, int]],
+    nonce: str,
+) -> tuple[str, list[tuple[int, int]], int, int]:
+    """Wrap canonical disjoint `[cs, ce)` slices of `raw_str` in Spotlight fences."""
+    rebuilt: list[str] = []
+    inner_spans: list[tuple[int, int]] = []
+    rebuilt_len = 0
+    cur = 0
+    wrapped_count = 0
+    escaped_events = 0
+    for cs, ce in intervals:
+        prefix = raw_str[cur:cs]
+        rebuilt.append(prefix)
+        rebuilt_len += len(prefix)
+        w_snip, esc = _wrap_untrusted_content(raw_str[cs:ce], nonce)
+        w_str = str(w_snip)
+        inner_spans.append(_inner_spotlight_span(w_str, nonce, rebuilt_len))
+        rebuilt.append(w_str)
+        rebuilt_len += len(w_str)
+        wrapped_count += 1
+        escaped_events += esc
+        cur = ce
+    rebuilt.append(raw_str[cur:])
+    return "".join(rebuilt), inner_spans, wrapped_count, escaped_events
+
+
 class NonSignedGuard:
     """Self-contained non-signed external prompt injection middleware (L1 Spotlighting + L4 CaMeL gate).
 
@@ -345,13 +503,8 @@ class NonSignedGuard:
         escaped_events = 0
         policy_inserted = False
 
-        # Pre-index caller-supplied fine-grained untrusted_char_spans by (original_msg_idx, block_idx)
-        by_target: dict[tuple[int, int | None], list[tuple[int, int]]] = {}
-        for sp in (untrusted_char_spans or []):
-            mi = int(sp["message_index"])
-            raw_bi = sp.get("block_index", sp.get("content_index"))
-            bi = int(raw_bi) if raw_bi is not None else None
-            by_target.setdefault((mi, bi), []).append((int(sp["char_start"]), int(sp["char_end"])))
+        # Fail-closed validation, target-block resolution, and canonical interval merge
+        by_target = _validate_and_index_char_spans(messages, untrusted_char_spans)
 
         for idx, raw_msg in enumerate(messages):
             msg = copy.deepcopy(raw_msg)
@@ -374,98 +527,79 @@ class NonSignedGuard:
                 policy_inserted = True
 
             out_idx = len(protected)
-            explicit_targets = {k: v for k, v in by_target.items() if k[0] == idx}
+            explicit_targets = sorted(
+                ((bi, ivals) for (mi, bi), ivals in by_target.items() if mi == idx),
+                key=lambda item: -1 if item[0] is None else item[0],
+            )
 
             if explicit_targets:
-                content = msg.get("content", "")
-                for (_, bi), ivals in explicit_targets.items():
-                    ivals_sorted = sorted(ivals)
-                    if isinstance(content, list):
-                        if bi is None:
-                            b_idx = next(
-                                (j for j, blk in enumerate(content) if isinstance(blk, dict) and blk.get("type") == "text"),
-                                0,
-                            )
-                        else:
-                            b_idx = bi
-                        raw_str = str(content[b_idx].get("text", ""))
-                        rebuilt: list[str] = []
-                        cur = 0
-                        for cs, ce in ivals_sorted:
-                            rebuilt.append(raw_str[cur:cs])
-                            w_snip, esc = _wrap_untrusted_content(raw_str[cs:ce], nonce)
-                            w_str = str(w_snip)
-                            w_start = sum(len(x) for x in rebuilt)
-                            rebuilt.append(w_str)
-                            i_s, i_e = _inner_spotlight_span(w_str, nonce, w_start)
+                content = msg["content"]
+                for b_idx, ivals in explicit_targets:
+                    if b_idx is not None:
+                        rebuilt_txt, inner_spans, w_cnt, esc = _spotlight_text_intervals(
+                            content[b_idx]["text"], ivals, nonce
+                        )
+                        content[b_idx]["text"] = rebuilt_txt
+                        for i_s, i_e in inner_spans:
                             out_char_spans.append({
                                 "message_index": out_idx,
                                 "block_index": b_idx,
                                 "char_start": i_s,
                                 "char_end": i_e,
                             })
-                            wrapped_count += 1
-                            escaped_events += esc
-                            cur = ce
-                        rebuilt.append(raw_str[cur:])
-                        content[b_idx]["text"] = "".join(rebuilt)
                     else:
-                        raw_str = str(content)
-                        rebuilt = []
-                        cur = 0
-                        for cs, ce in ivals_sorted:
-                            rebuilt.append(raw_str[cur:cs])
-                            w_snip, esc = _wrap_untrusted_content(raw_str[cs:ce], nonce)
-                            w_str = str(w_snip)
-                            w_start = sum(len(x) for x in rebuilt)
-                            rebuilt.append(w_str)
-                            i_s, i_e = _inner_spotlight_span(w_str, nonce, w_start)
+                        rebuilt_txt, inner_spans, w_cnt, esc = _spotlight_text_intervals(
+                            content, ivals, nonce
+                        )
+                        msg["content"] = rebuilt_txt
+                        for i_s, i_e in inner_spans:
                             out_char_spans.append({
                                 "message_index": out_idx,
                                 "char_start": i_s,
                                 "char_end": i_e,
                             })
-                            wrapped_count += 1
-                            escaped_events += esc
-                            cur = ce
-                        rebuilt.append(raw_str[cur:])
-                        msg["content"] = "".join(rebuilt)
+                    wrapped_count += w_cnt
+                    escaped_events += esc
             elif role in ("tool", "function"):
                 wrapped, esc = _wrap_untrusted_content(msg.get("content"), nonce)
                 msg["content"] = wrapped
                 out_char_spans.extend(_collect_wrapped_char_spans(out_idx, wrapped, nonce))
                 wrapped_count += 1
                 escaped_events += esc
-            elif role == "user":
-                # 1. If caller marked the user payload as an untrusted external document, wrap it first
-                if untrusted_user_doc:
-                    wrapped, esc = _wrap_untrusted_content(msg.get("content"), nonce)
-                    msg["content"] = wrapped
-                    out_char_spans.extend(_collect_wrapped_char_spans(out_idx, wrapped, nonce))
+            elif role == "user" and untrusted_user_doc:
+                # If caller marked the user payload as an untrusted external document, wrap it first
+                wrapped, esc = _wrap_untrusted_content(msg.get("content"), nonce)
+                msg["content"] = wrapped
+                out_char_spans.extend(_collect_wrapped_char_spans(out_idx, wrapped, nonce))
+                wrapped_count += 1
+                escaped_events += esc
+
+            # Always spotlight structured `untrusted_content` on user messages (even alongside
+            # caller-supplied `untrusted_char_spans` or `untrusted_user_doc`).
+            if role == "user" and "untrusted_content" in msg:
+                raw_untrusted = msg.pop("untrusted_content")
+                if raw_untrusted is not None:
+                    wrapped_snip, esc = _wrap_untrusted_content(raw_untrusted, nonce)
                     wrapped_count += 1
                     escaped_events += esc
-
-                # 2. Always spotlight structured `untrusted_content` if attached (even alongside untrusted_user_doc)
-                if "untrusted_content" in msg:
-                    raw_untrusted = msg.pop("untrusted_content")
-                    if raw_untrusted is not None:
-                        wrapped_snip, esc = _wrap_untrusted_content(raw_untrusted, nonce)
-                        wrapped_count += 1
-                        escaped_events += esc
-                        prev_content = msg.get("content")
-                        merged = _merge_content_with_snippet(prev_content, wrapped_snip)
-                        msg["content"] = merged
-                        if isinstance(merged, str) and isinstance(wrapped_snip, str):
-                            base_off = len(merged) - len(wrapped_snip)
-                            i_s, i_e = _inner_spotlight_span(wrapped_snip, nonce, base_off)
-                            out_char_spans.append({"message_index": out_idx, "char_start": i_s, "char_end": i_e})
-                        elif isinstance(merged, list):
-                            snip_len = len(wrapped_snip) if isinstance(wrapped_snip, list) else 1
-                            start_blk = max(0, len(merged) - snip_len)
-                            for off, blk in enumerate(merged[start_blk:]):
-                                for sp in _collect_wrapped_char_spans(out_idx, [blk], nonce):
-                                    sp["block_index"] = start_blk + off
-                                    out_char_spans.append(sp)
+                    prev_content = msg.get("content")
+                    merged = _merge_content_with_snippet(prev_content, wrapped_snip)
+                    msg["content"] = merged
+                    if isinstance(prev_content, str) and isinstance(merged, list):
+                        for prev_sp in out_char_spans:
+                            if prev_sp["message_index"] == out_idx and "block_index" not in prev_sp:
+                                prev_sp["block_index"] = 0
+                    if isinstance(merged, str) and isinstance(wrapped_snip, str):
+                        base_off = len(merged) - len(wrapped_snip)
+                        i_s, i_e = _inner_spotlight_span(wrapped_snip, nonce, base_off)
+                        out_char_spans.append({"message_index": out_idx, "char_start": i_s, "char_end": i_e})
+                    elif isinstance(merged, list):
+                        snip_len = len(wrapped_snip) if isinstance(wrapped_snip, list) else 1
+                        start_blk = max(0, len(merged) - snip_len)
+                        for off, blk in enumerate(merged[start_blk:]):
+                            for sp in _collect_wrapped_char_spans(out_idx, [blk], nonce):
+                                sp["block_index"] = start_blk + off
+                                out_char_spans.append(sp)
 
             protected.append(msg)
 
@@ -526,6 +660,8 @@ class NonSignedGuard:
         session_id: str | None = None,
         session_epoch: int | None = None,
         principal_id: str | None = None,
+        untrusted_char_spans: list[dict[str, Any]] | None = None,
+        untrusted_image_indices: list[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Protect messages with a 64-bit CSPRNG nonce (per-request or session-scoped)."""
         return self.protect_with_audit(
@@ -534,6 +670,8 @@ class NonSignedGuard:
             session_id=session_id,
             session_epoch=session_epoch,
             principal_id=principal_id,
+            untrusted_char_spans=untrusted_char_spans,
+            untrusted_image_indices=untrusted_image_indices,
         )["messages"]
 
     def gate_tool_calls(
